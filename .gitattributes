@@ -1,0 +1,6 @@
+# Normalize line endings to LF everywhere: CRLF breaks Makefile recipes and
+# shell scripts on Linux/macOS.
+* text=auto eol=lf
+
+*.pdf binary
+*.png binary

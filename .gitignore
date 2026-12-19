@@ -1,0 +1,13 @@
+# Secrets
+.env
+.claude/settings.local.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.gitattributes/
+
+# raw/ and rejects/ are NOT ignored: one full run is committed (submission checklist).

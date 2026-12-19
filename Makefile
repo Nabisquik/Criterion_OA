@@ -1,0 +1,62 @@
+# Local Postgres (Docker) and Part 2 helpers.
+# Recipes are POSIX sh. All psql runs inside the container over the local socket,
+# using the container's own POSTGRES_* env vars: this Makefile never reads .env
+# and never prints credentials.
+
+COMPOSE     := docker compose
+EXEC        := $(COMPOSE) exec -T db
+SAMPLE_DB   := criterion_sample
+SAMPLE_SQL  := sql/part2/00_sample_flow_records.sql
+PSQL_MAIN   := psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+PSQL_SAMPLE := psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d $(SAMPLE_DB)
+
+.DEFAULT_GOAL := help
+.PHONY: help up down reset psql psql-sample load-sample part2
+
+help:
+	@echo "up           start Postgres and wait until healthy"
+	@echo "down         stop Postgres (data kept)"
+	@echo "reset        DELETE the data volume and restart (asks; CONFIRM=1 skips)"
+	@echo "psql         psql shell on the main database"
+	@echo "psql-sample  psql shell on $(SAMPLE_DB)"
+	@echo "load-sample  drop, recreate and load $(SAMPLE_DB) from $(SAMPLE_SQL)"
+	@echo "part2        load-sample, then run sql/part2/0[1-9]_*.sql in order"
+
+up:
+	$(COMPOSE) up -d --wait
+
+down:
+	$(COMPOSE) down
+
+reset:
+	@if [ "$(CONFIRM)" != "1" ]; then \
+		printf 'This deletes the Postgres volume and ALL its data. Continue? [y/N] '; \
+		read ans; \
+		case "$$ans" in y|Y) ;; *) echo "Aborted."; exit 1 ;; esac; \
+	fi
+	$(COMPOSE) down --volumes
+	$(MAKE) up
+
+psql:
+	$(COMPOSE) exec db sh -c '$(PSQL_MAIN)'
+
+psql-sample:
+	$(COMPOSE) exec db sh -c '$(PSQL_SAMPLE)'
+
+# criterion_sample is owned entirely by this target (D-001, D-008): it is
+# recreated on every run, so the result is always exactly the source rows.
+# DROP/CREATE DATABASE cannot run inside a transaction, so they go first as
+# separate statements; the load itself is one transaction that stops on error.
+load-sample:
+	$(EXEC) sh -c '$(PSQL_MAIN) -q -c "DROP DATABASE IF EXISTS $(SAMPLE_DB) WITH (FORCE)" -c "CREATE DATABASE $(SAMPLE_DB)"'
+	$(EXEC) sh -c '$(PSQL_SAMPLE) -q --single-transaction' < $(SAMPLE_SQL)
+	@printf 'Loaded %s rows into %s.pipeline.flow_raw\n' \
+		"$$($(EXEC) sh -c '$(PSQL_SAMPLE) -tA -c "SELECT count(*) FROM pipeline.flow_raw"')" $(SAMPLE_DB)
+
+part2: load-sample
+	@set -- sql/part2/0[1-9]_*.sql; \
+	if [ ! -e "$$1" ]; then echo "No Part 2 queries yet."; exit 0; fi; \
+	for f in "$$@"; do \
+		echo "== $$f"; \
+		$(EXEC) sh -c '$(PSQL_SAMPLE)' < "$$f" || exit 1; \
+	done
