@@ -8,6 +8,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
-sql/part2/ai_query_review_demos.sql
 
 # raw/ and rejects/ are NOT ignored: one full run is committed (submission checklist).
