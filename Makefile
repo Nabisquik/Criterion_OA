@@ -1,7 +1,9 @@
 # Local Postgres (Docker) and Part 2 helpers.
 # Recipes are POSIX sh. All psql runs inside the container over the local socket,
-# using the container's own POSTGRES_* env vars: this Makefile never reads .env
-# and never prints credentials.
+# using the container's own POSTGRES_* env vars, and never prints credentials.
+# The one exception is `test`: pytest connects from the host, so that recipe
+# exports .env into the environment of the pytest process only (nothing is
+# echoed). The Python code reads only os.environ.
 
 COMPOSE     := docker compose
 EXEC        := $(COMPOSE) exec -T db
@@ -11,7 +13,7 @@ PSQL_MAIN   := psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB
 PSQL_SAMPLE := psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d $(SAMPLE_DB)
 
 .DEFAULT_GOAL := help
-.PHONY: help up down reset psql psql-sample load-sample part2
+.PHONY: help up down reset psql psql-sample load-sample part2 test lint
 
 help:
 	@echo "up           start Postgres and wait until healthy"
@@ -21,6 +23,8 @@ help:
 	@echo "psql-sample  psql shell on $(SAMPLE_DB)"
 	@echo "load-sample  drop, recreate and load $(SAMPLE_DB) from $(SAMPLE_SQL)"
 	@echo "part2        load-sample, then run sql/part2/0[1-9]_*.sql in order"
+	@echo "test         run pytest (needs make up; uses the criterion_test database)"
+	@echo "lint         ruff check + ruff format --check"
 
 up:
 	$(COMPOSE) up -d --wait
@@ -60,3 +64,14 @@ part2: load-sample
 		echo "== $$f"; \
 		$(EXEC) sh -c '$(PSQL_SAMPLE)' < "$$f" || exit 1; \
 	done
+
+# Tests run on the host and connect to Postgres on 127.0.0.1:POSTGRES_PORT.
+# Each test works inside a rolled-back transaction in criterion_test.
+# Extra pytest arguments: make test PYTEST_ARGS="-k latest -x"
+test:
+	@[ -f .env ] || { echo ".env not found: cp .env.example .env and set a password"; exit 1; }
+	@set -a; . ./.env; set +a; uv run pytest $(PYTEST_ARGS)
+
+lint:
+	uv run ruff check .
+	uv run ruff format --check .

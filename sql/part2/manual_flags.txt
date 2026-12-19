@@ -1,0 +1,49 @@
+Sample manual notes
+
+Formats
+
+date_cycle_id: always 10 digits. It reads as YYMMDD of eff_gas_day, then the 2-digit cycle_id, then 09 (for example 2212270209). This holds in all 15 rows, estimates included.
+nomination_id, pipeline rows (13 rows): always 27 characters, mask 999999999AAAAAAAA9999999999. It reads as metadata_id (19 characters), then YYMMDD, then the 1-digit cycle, then 9.
+nomination_id, estimate rows (2 rows): 29 characters, mask …999999999999. It reads as metadata_id followed by the full 10-digit date_cycle_id.
+metadata_id: always 006542526BLUELAKE13 for RPQ and …BLUELAKE23 for DPQ.
+post_date - eff_gas_day: −1 for 12-27 EVE, 12-28 TIM, 12-28 EVE and both estimates. It is 0 for every ID1, ID2 and ID3 row.
+post_time: NULL on the 13 pipeline rows. Both estimate rows have 20:53:18.577951+00.
+file_name: always 999_999999_9.AAA (for example 006_221227_2.csv), where the digits are tsp_short, YYMMDD and cycle_id. It is NULL on both estimate rows.
+Anomalies (observations only)
+Missing cycles, 12-27: Timely is missing for both directions. Evening is also missing for DPQ, while RPQ has it (9a90d990…).
+
+Missing cycles, 12-28: ID2 and ID3 are missing for both directions.
+
+Estimates: they exist only on 12-28. That's the gas day where pipeline cycles were also posted for both directions.
+
+Estimate DPQ values (345afe16…, 12-28): scheduled_quantity 520,417 and operationally_available 479,583. These are the same values as the 12-27 DPQ ID1, ID2 and ID3 rows (b33d9687…, fc51c6a1…, 5b10a533…). They differ from every 12-28 DPQ pipeline cycle (348,988 / 348,988 / 312,328).
+
+Estimate scrape_date: both estimate rows (6ad08ea1…, 345afe16…) have 2022-12-27 14:01:48. That is the same timestamp as the 12-27 ID1 rows (9e22f044…, b33d9687…).
+
+Estimate identifiers: both estimate rows differ from the pipeline rows in three ways:
+
+nomination_id is 29 characters instead of 27, built differently (see Formats).
+file_name is NULL.
+post_time is the only non-NULL post_time in the data, and it's a time with a +00 offset.
+The estimate's cycle_desc is the full phrase "Criterion Estimate", while the pipeline rows use 3-letter codes.
+
+Shared timestamps across cycles:
+
+12-27 ID2 and ID3 (all 4 rows) share scrape_date and load_date 2022-12-27 21:42:54.
+The 12-28 EVE rows (0aa95162…, e03cf9de…) are one second later, at 21:42:55.
+Gap between load and scrape: load_date differs from scrape_date in only four places:
+
+12-27 ID1 (both rows): 4 seconds later.
+12-27 EVE RPQ: 1 second later.
+Both estimates: about 6h52m later.
+Everywhere else the two are equal.
+
+Seen in the source file, not covered by the profile: I spotted these while reading the INSERTs; no profile query checks them.
+
+loc_zone is 'FS ', with a trailing space.
+design_capacity (306,000 RPQ / 714,000 DPQ) is lower than operating_capacity (1,000,000).
+Tell me if you want them added to the profile.
+
+Flags
+The .gitattributes/ line in .gitignore still needs your check. It matches only a directory, so the .gitattributes file is still tracked. If you meant to ignore the file, that would undo the LF normalisation.
+Numbering: the profile took 01_, so the next files will be 02_latest_value, 03_quality_checks and 04_corrected_ai_query.
