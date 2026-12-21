@@ -11,6 +11,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DDL_PATH = REPO_ROOT / "db" / "init" / "01_flow_raw.sql"
+KEY_DDL_PATH = REPO_ROOT / "db" / "init" / "02_flow_raw_natural_key.sql"
 PART2_DIR = REPO_ROOT / "sql" / "part2"
 
 

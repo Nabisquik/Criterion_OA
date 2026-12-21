@@ -24,7 +24,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from tests.sqlutil import DDL_PATH, load_sql
+from tests.sqlutil import DDL_PATH, KEY_DDL_PATH, load_sql
 
 TEST_DB = "criterion_test"
 REQUIRED_ENV = ("POSTGRES_USER", "POSTGRES_PASSWORD")
@@ -85,3 +85,13 @@ def db(test_dbname: str) -> Iterator[psycopg.Connection]:
     finally:
         conn.rollback()
         conn.close()
+
+
+@pytest.fixture
+def db_keyed(db: psycopg.Connection) -> psycopg.Connection:
+    """`db` plus the natural-key constraint: the schema the Part 1 load runs against.
+
+    Part 2 tests use plain `db`, because they insert duplicate keys on purpose.
+    """
+    db.execute(load_sql(KEY_DDL_PATH))
+    return db

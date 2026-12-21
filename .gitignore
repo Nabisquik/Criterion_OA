@@ -9,4 +9,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# raw/ and rejects/ are NOT ignored: one full run is committed (submission checklist).
+# Pipeline output (data/runs/<run_id>/: raw responses, rejects, flags, logs) is
+# NOT ignored: the submission includes full runs (D-013).
+

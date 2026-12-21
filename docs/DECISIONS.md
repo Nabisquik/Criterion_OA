@@ -30,32 +30,40 @@ These feed the README and the review call.
   unmodified (unlike c), so it stays identical to the provided input.
 
 ## D-002: Natural key for idempotent loads (Part 1)
-- **Status:** open
+- **Status:** decided
 - **Context:** `flow_uuid` is random, so it can't detect duplicates on re-run.
-- **Candidate key:** tsp + loc + direction (loc_qti) + eff_gas_day + cycle_id
-  (+ anything else that makes a row unique on these sites?)
 - **Options:** unique constraint + `ON CONFLICT DO UPDATE` / `DO NOTHING`;
   delete-and-reload per (pipeline, gas_day, cycle, direction) in one transaction.
-- **Evidence from Part 2:** check I1 in `sql/part2/03_quality_checks.sql`
-  already treats tsp + loc + loc_qti + eff_gas_day + cycle_id as unique and
-  flags any duplicate. The Blue Lake sample has none (one row per key).
-- **Depends on D-003:** if re-posts overwrite, this key can be a unique
-  constraint and I1 should always return 0. If re-posts keep history, the key
-  needs a version column (for example `scrape_date`), and I1 would flag
-  legitimate re-posts. Decide the two together.
-- **Decision:**
+- **Decision:** `(tsp, loc, loc_qti, eff_gas_day, cycle_id)`, enforced by
+  `uq_flow_raw_natural_key UNIQUE NULLS NOT DISTINCT` in
+  `db/init/02_flow_raw_natural_key.sql`. The load is
+  `INSERT ... ON CONFLICT ON CONSTRAINT ... DO UPDATE`.
 - **Why:**
+  - Evidence: the key is unique in every response observed from both sites
+    (AlaTenn 4 gas days, Tallgrass 2 gas days, all cycles and directions), and
+    Part 2 check I1 already treats it as unique.
+  - A constraint makes duplicates impossible for every writer, not only for
+    this loader. Delete-and-reload would change `flow_uuid` on every run, which
+    would look like churn to the Part 3 sync.
+  - `NULLS NOT DISTINCT` closes the gap where a NULL key column would let a
+    duplicate through. The validator rejects rows with a missing key anyway.
 
 ## D-003: Re-posted cycles
-- **Status:** open
+- **Status:** decided
 - **Context:** What if a site re-posts the same cycle with changed values? Overwrite,
   or keep history?
-- **Already assumed on the read side:** `sql/part2/02_latest_value.sql` resolves
-  two rows with the same key and cycle by latest `scrape_date`, then latest
-  `load_date`, then lowest `flow_uuid` (NULL timestamps lose), so the latest
-  scrape wins. Covered by tests in `tests/part2/test_latest_value.py`. Whether
-  the load overwrites or keeps history is still open (see D-002).
-- **Decision:**
+- **Decision:** Overwrite in place, and only when a value actually changed
+  (`WHERE (current values) IS DISTINCT FROM (incoming values)`). The row keeps
+  its `flow_uuid`; `scrape_date`, `file_name` and `load_date` move to the run
+  that brought the change. A re-run with identical data writes nothing.
+- **Why:**
+  - `flow_raw` then always holds one row per key, so I1 stays at 0 and readers
+    don't need a tie-break. (The tie-break in `02_latest_value.sql` remains as a
+    safety net and for the sample data.)
+  - History is not lost: every run keeps its raw responses unchanged (D-013),
+    and each row's `file_name` names the file its current values came from.
+  - "Unchanged" rows not being rewritten gives Part 3 a clean signal:
+    `load_date` moves only when the data did.
 
 ## D-004: Change tracking for the Snowflake sync (Part 3)
 - **Status:** open
@@ -70,15 +78,61 @@ These feed the README and the review call.
 - **Decision:**
 
 ## D-006: Source access per site
-- **Status:** open
+- **Status:** decided
 - **Context:** Check DevTools Network tab first: a CSV/JSON download or XHR
   endpoint is sturdier than parsing rendered HTML.
-- **AlaTenn:**
-- **Tallgrass:**
+- **AlaTenn:** The grid is filled by a JSON endpoint,
+  `OpAvailPosting/GetOpAvailPostings?tspno=3`, which takes the page's filter
+  fields (`GasDay`, `CycleId`, `LocPurpCode`) and filters on the server. Called
+  directly with `requests` (session cookie from one page load). One call per
+  gas day, cycle and direction; the response's `Total` is compared with the row
+  count to detect truncation.
+- **Tallgrass:** No JSON endpoint exists: the network log shows only the page
+  and Incapsula's challenge script, and the grid is rendered by a WebForms
+  postback. Plain HTTP is blocked by the Incapsula JavaScript challenge.
+  Playwright (headless Chromium) passes the challenge once; the adapter then
+  sends the form's **Download** postback from inside the page for each gas
+  day, cycle and direction. The response is a tab-separated file with named
+  columns.
+- **Why not parse the Tallgrass grid:** the download has machine column names,
+  includes columns the grid may hide, and needs no CSS selectors, so a restyle
+  of the page does not break it. The browser is only the way in.
 
 ## D-007: Column mapping per site
-- **Status:** open
-- Fill in a table: flow_raw column | AlaTenn source | Tallgrass source | notes.
+- **Status:** decided (one item open: Tallgrass `CAP_QTY`)
+- Rule: a column is filled only from a field the site publishes. Everything
+  else stays NULL (`date_cycle_id`, `nomination_id`, `metadata_id`, `tsp_short`,
+  `loc_key`, `source_type_id`, `tsq_sign`, `hourly_cycle_id`, `cycle_num`,
+  `flow_*`, `loc_qti_id`, `loc_qti_short`, `it_*`, `loc_prop`, `loc_segment`,
+  `storage_*`, ...): those are Criterion-internal codes or not published.
+
+| flow_raw | AlaTenn | Tallgrass | Note |
+|---|---|---|---|
+| tsp | `TspDunsNo` | `TSP_DUNS_NO` | DUNS number, as in the sample's 9-digit `tsp` |
+| tsp_name | `TspNm` | `TSP_NM` | as published |
+| cycle_id | `CycleId` | `CYCLE_ID` | via the cycle map (D-016) |
+| cycle_desc | from cycle_id | from cycle_id | `TIM/EVE/ID1/ID2/ID3`, the sample's convention; site text stays in raw |
+| eff_gas_day | `GasDay` | `GAS_DAY` | date part |
+| eff_gas_day_time | hour of `EffDate` | NULL | `'9'`, the sample's form |
+| end_eff_gas_day | `EffDateTo` | NULL | date part |
+| post_date, post_time | `PostDate` | `POST_DT`, `POST_TM` | as published (site local time) |
+| loc, loc_name | `LocId`, `LocNm` | `LOC_ID`, `LOC_NM` | |
+| loc_zone | `ZoneNm` | NULL | null in every AlaTenn row seen so far |
+| loc_purp_desc | `LocPurpDescr` | from the request | `Receipt Location` / `Delivery Location` |
+| loc_qti | `LocQtyTypeCode` | from the request | `RPQ` / `DPQ`; the Tallgrass file has no direction column |
+| loc_qti_desc | `LocQtyTypeDescr` | NULL | |
+| meas_basis_desc | `MeasBasisDescr` | NULL | |
+| design_capacity | `DesignCapQty` | NULL | **open:** `CAP_QTY` is not mapped until the grid header confirms it is design capacity |
+| operating_capacity | `OprCapQty` | `OP_CAP_QTY` | |
+| scheduled_quantity | `TotalSchdQty` | `NET_SCHD_QTY` | D-015 |
+| operationally_available | `OprAvailCapQty` | `OPER_AVAIL_CAP_QTY` | |
+| unsubscribed_capacity | NULL | `UNSUB_QTY` | |
+| bidirectional | NULL | `BI_DI` | |
+| scrape_date | fetch time, UTC | fetch time, UTC | |
+| file_name | raw file path | raw file path | relative to the data directory |
+
+- The mapping is data, not code: each adapter declares a `SiteSpec`
+  (`src/criterion_pipeline/adapters/*.py`) and `normalize.py` applies it.
 
 ## D-008: Re-running the sample load
 - **Status:** decided
@@ -175,3 +229,121 @@ These feed the README and the review call.
   - Judgment call: per-direction rows are wider than the original "per
     location". If one number per location is wanted, which direction (or what
     combination of the two) to use is a business decision.
+
+## D-012: "Last 3 gas days" in the scraper (Part 1)
+- **Status:** decided
+- **Context:** A gas day runs 9:00 to 9:00 Central. Both sites post gas day
+  D+1's Timely cycle in the late afternoon of day D.
+- **Options:** D-2..D; D-2..D+1 (4 days); D-3..D-1 (completed days only).
+- **Decision:** D-2, D-1, D, where D = the gas day in progress in
+  `America/Chicago` (before 9:00 it is still yesterday's). `RUN_AS_OF` /
+  `--as-of` overrides "now" for backfills.
+- **Why:** It is exactly three gas days, includes the intraday cycles of the
+  current day, and D+1 is picked up by the next day's run. The clock is
+  explicit, so the result does not depend on the machine's time zone (the
+  problem D-009 found in the AI query).
+
+## D-013: Raw files are kept per run, never overwritten
+- **Status:** decided
+- **Context:** Requirement 2: save each raw response as its own file before
+  parsing. Overwrite a fixed path, or keep every run?
+- **Decision:** `data/runs/<run_id>/raw/<pipeline>/<gas_day>/<cycle_id>-<CYC>_<direction>.<ext>`,
+  plus `rejects.csv`, `flags.csv`, `manifest.json` and `run.log` in the same
+  run directory. `data/` is committed: the submission includes a full run and
+  its immediate re-run, which shows the re-run loading nothing new.
+- **Why:** `flow_raw.file_name` always points at the exact bytes that produced
+  the row; a revised re-post stays auditable; and after a parser fix a run can
+  be replayed without asking the site again (`make replay`). A run is about
+  2 MB.
+
+## D-014: Reject or flag
+- **Status:** decided
+- **Decision:**
+  - **Reject** (reject file, never loaded): missing key column, wrong type or
+    format, value too long for its column, unknown cycle or direction code,
+    negative quantity, `operationally_available > operating_capacity`, a row
+    that is not for the requested gas day / cycle / direction, a natural
+    key that appears more than once in one file (all copies), and **negative
+    capacity**: `scheduled_quantity > operating_capacity`, so capacity -
+    scheduled is below zero.
+  - **Flag** (loaded, and listed in `flags.csv`): `operationally_available !=
+    operating_capacity - scheduled_quantity`.
+  - A unit with more than 20 % rejected rows (`REJECT_THRESHOLD`) is marked
+    failed and none of it is loaded. A row rejected **only** for negative
+    capacity does not count toward that limit.
+- **Why:**
+  - Assignment requirement 4 sends impossible values "for example, negative
+    capacity" to the reject file. In pipeline postings, negative capacity means
+    negative operationally available capacity: scheduled above operating
+    capacity. AlaTenn floors the posted available at 0 (for example loc 020071:
+    560 / 2113 / 0), so the number posted is not negative, but the condition
+    is. Decided 2026-12-21 to reject these rows; it replaces the earlier
+    load-and-flag rule.
+  - They are a condition the site really posts (6 of 62 AlaTenn delivery rows
+    per cycle in the 12/19 fixture), not a sign of a broken file, so they
+    don't count toward the limit; otherwise a unit could fail and lose its
+    good rows because of them.
+  - `available > capacity` is different: it cannot follow from
+    available = capacity - scheduled with scheduled >= 0, so it is rejected.
+  - A high reject share points at a changed layout rather than bad rows, and a
+    half-loaded cycle is worse than a missing one.
+
+## D-015: Tallgrass scheduled quantity is NET_SCHD_QTY
+- **Status:** decided
+- **Context:** The Tallgrass file has `SCHD_QTY` and `NET_SCHD_QTY`.
+- **Decision:** `scheduled_quantity` <- `NET_SCHD_QTY`. `SCHD_QTY` stays in the
+  raw file.
+- **Why:** `OPER_AVAIL_CAP_QTY = OP_CAP_QTY - NET_SCHD_QTY` on every row
+  checked (14 files); with `SCHD_QTY` it fails on about 75 % of rows. The net
+  figure is the one the site's own available capacity is built from.
+
+## D-016: Cycle codes
+- **Status:** decided
+- **Context:** Both sites number Intraday 3 as **6**; neither has a code 5.
+  Tallgrass also offers `0 = Best Available`.
+- **Decision:** Site code 6 -> `cycle_id` 5 (ID3). Each adapter declares its
+  own code map. "Best Available" is never requested, and a row carrying a code
+  outside the map is rejected.
+- **Why:** `flow_raw` uses 1..5 in posting order (CLAUDE.md), and Part 2's
+  latest-value logic depends on that order. "Best Available" returns whichever
+  cycle is latest under that cycle's own id, so requesting it would only
+  duplicate a real cycle, and 0 means Criterion Estimate in `flow_raw`.
+
+## D-017: The natural-key constraint lives in its own init script
+- **Status:** decided
+- **Decision:** `db/init/02_flow_raw_natural_key.sql`, idempotent. `make migrate`
+  applies it to an existing database; a fresh volume gets it automatically.
+- **Why:** `01_flow_raw.sql` stays a verbatim copy of the Reference DDL, and
+  the Part 2 tests build on it alone because they must insert duplicate keys to
+  prove the quality checks catch them. No `make reset` (data loss) is needed.
+
+## D-018: Failure policy and exit codes
+- **Status:** decided
+- **Decision:**
+  - The unit of work is one (pipeline, gas day, cycle, direction): one request,
+    one raw file, one transaction, one log line.
+  - A cycle with no rows is `not_available` (INFO), except Timely, which must
+    exist for every day in the window and is a failure when empty.
+  - A failed unit does not stop later units; a site that cannot be opened (or
+    no longer matches its adapter) fails only its own pipeline.
+  - Exit code 0 = every unit loaded or not available; 1 = at least one unit
+    failed; 2 = configuration or database not usable, nothing fetched.
+- **Why:** One site being down must not cost the other site's data, but the
+  scheduler still has to see a non-zero exit. AlaTenn really does skip intraday
+  cycles (gas day 2026-12-18 has no Intraday 1), so that cannot be an error.
+
+## D-019: Tallgrass can re-send its previous download
+- **Status:** decided
+- **Context:** Found while capturing fixtures. Asked for a gas day that has no
+  postings at all, the Tallgrass Download returns the previous download of the
+  session, byte for byte, instead of an empty file. (For a gas day that exists
+  but whose cycle is not posted it returns a header-only file, as expected.)
+  Tallgrass rows carry no direction, so a re-sent delivery file answering a
+  receipt request could not be told apart by its rows.
+- **Decision:** Two guards. The validator rejects rows whose gas day or cycle
+  is not the requested one. The runner fails a unit whose non-empty response
+  is byte-identical to an earlier response of the same run.
+- **Why:** Gas days inside the normal window always have postings, so this
+  should not trigger in daily runs; the guards are for backfills and for the
+  day the site misbehaves. Failing loudly is right: it is never a legitimate
+  answer.

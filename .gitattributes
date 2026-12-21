@@ -4,3 +4,8 @@
 
 *.pdf binary
 *.png binary
+
+# Saved site responses are evidence: store them byte for byte, never convert
+# line endings (Tallgrass sends CRLF; manifest.json records each file's sha256).
+data/runs/*/raw/** -text
+tests/fixtures/** -text
