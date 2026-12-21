@@ -80,15 +80,10 @@ class NormalizedRow:
 
 @dataclass(frozen=True)
 class Reject:
-    """A row kept out of the table, with every reason it failed.
-
-    counts_toward_limit is False when the only reason is a condition the site
-    really posts (negative capacity, D-014), so it cannot fail the unit.
-    """
+    """A row kept out of the table, with every reason it failed."""
 
     row: NormalizedRow
     reasons: tuple[str, ...]
-    counts_toward_limit: bool = True
 
 
 @dataclass(frozen=True)

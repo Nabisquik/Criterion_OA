@@ -291,26 +291,33 @@ def test_unit_over_the_reject_limit_fails_and_loads_nothing(
     assert len(loaded) == 29
 
 
-def test_negative_capacity_rejects_do_not_count_toward_the_limit(
-    settings: Settings, loaded: list
-) -> None:
+def test_scheduled_above_capacity_is_loaded_and_flagged(settings: Settings, loaded: list) -> None:
     def body(req: FetchRequest) -> bytes:
         rows = rows_for(req, 5)
         if (req.gas_day, req.cycle, req.direction) == (DAYS[0], Cycle.TIM, Direction.RECEIPT):
-            for row in rows[:2]:  # 2 of 5 = 40%: over the 20% limit if they counted
-                row.update(sched=150, avail=0)  # cap 100: capacity - scheduled = -50
+            for row in rows[:2]:  # 2 of 5 = 40%: over the 20% limit if they were rejects
+                row.update(sched=150, avail=0)  # cap 100, available floored at 0 as AlaTenn does
         return json.dumps(rows).encode()
 
     code, manifest, run_dir = do_run(settings, {"site": make_adapter("site", body)})
     assert code == 0
     unit = units(manifest, gas_day="2026-12-18", cycle="TIM", direction="receipt")[0]
-    assert (unit["status"], unit["rejected"], unit["inserted"]) == ("loaded", 2, 3)
-    with (run_dir / "rejects.csv").open(newline="", encoding="utf-8") as handle:
-        reasons = [row["reasons"] for row in csv.DictReader(handle)]
-    assert (
-        reasons == ["negative capacity: scheduled_quantity 150 exceeds operating_capacity 100"] * 2
+    assert (unit["status"], unit["rejected"], unit["flagged"], unit["inserted"]) == (
+        "loaded",
+        0,
+        2,
+        5,
     )
-    assert all(row["scheduled_quantity"] <= row["operating_capacity"] for c in loaded for row in c)
+    with (run_dir / "flags.csv").open(newline="", encoding="utf-8") as handle:
+        reasons = [row["reasons"] for row in csv.DictReader(handle)]
+    expected = (
+        "scheduled_quantity 150 exceeds operating_capacity 100; "
+        "operationally_available 0 != operating_capacity 100 - scheduled_quantity 150"
+    )
+    assert reasons == [expected, expected]
+    rows = [row for call in loaded for row in call]
+    over = [row for row in rows if row["scheduled_quantity"] > row["operating_capacity"]]
+    assert [(row["loc"], row["operationally_available"]) for row in over] == [("L0", 0), ("L1", 0)]
 
 
 def test_reject_file_exists_with_only_a_header_when_nothing_is_rejected(

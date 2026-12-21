@@ -96,16 +96,14 @@ the Part 2 sample (`nomination_id`, `date_cycle_id`, ...).
 - **Rejected** (to `rejects.csv`, never loaded): missing key column, wrong type or
   format, value too long, unknown cycle or direction code, negative quantity,
   available greater than operating capacity, a row that is not for the requested
-  gas day / cycle / direction, a key that appears twice in one file, and
-  **negative capacity**: scheduled greater than operating capacity, so capacity -
-  scheduled is below zero. AlaTenn posts these with available shown as 0 (for
-  example 020071: 560 / 2113 / 0); the condition is negative capacity even though
-  the posted number is not.
-- **Flagged** (loaded, listed in `flags.csv`): available != capacity - scheduled.
+  gas day / cycle / direction, and a key that appears twice in one file. We read
+  the assignment's "negative capacity" literally: a capacity or quantity below zero.
+- **Flagged** (loaded, listed in `flags.csv`): scheduled greater than operating
+  capacity, and available != capacity - scheduled. AlaTenn really posts the first
+  (for example 020071: 560 / 2113 / 0, available floored at 0), so rejecting it
+  would hide a real posting. Part 2 of the assignment also treats it as a flag.
 - Rejects never stop a run. A unit with more than 20 % rejects is marked failed and
   none of it is loaded, because that points at a layout change, not at bad rows.
-  Rows rejected only for negative capacity don't count toward that limit: they are
-  real postings, not a broken file.
 
 ### Safe to re-run (D-002, D-003, D-017)
 
