@@ -261,28 +261,36 @@ These feed the README and the review call.
 - **Decision:**
   - **Reject** (reject file, never loaded): missing key column, wrong type or
     format, value too long for its column, unknown cycle or direction code,
-    negative quantity, `operationally_available > operating_capacity`, a row
-    that is not for the requested gas day / cycle / direction, a natural
-    key that appears more than once in one file (all copies), and **negative
-    capacity**: `scheduled_quantity > operating_capacity`, so capacity -
-    scheduled is below zero.
-  - **Flag** (loaded, and listed in `flags.csv`): `operationally_available !=
+    negative quantity (this is the "negative capacity" of requirement 4: a
+    capacity or quantity below zero), `operationally_available >
+    operating_capacity`, a row that is not for the requested gas day / cycle /
+    direction, and a natural key that appears more than once in one file (all
+    copies).
+  - **Flag** (loaded, and listed in `flags.csv`, one row with every reason):
+    `scheduled_quantity > operating_capacity`, and `operationally_available !=
     operating_capacity - scheduled_quantity`.
   - A unit with more than 20 % rejected rows (`REJECT_THRESHOLD`) is marked
-    failed and none of it is loaded. A row rejected **only** for negative
-    capacity does not count toward that limit.
+    failed and none of it is loaded.
 - **Why:**
-  - Assignment requirement 4 sends impossible values "for example, negative
-    capacity" to the reject file. In pipeline postings, negative capacity means
-    negative operationally available capacity: scheduled above operating
-    capacity. AlaTenn floors the posted available at 0 (for example loc 020071:
-    560 / 2113 / 0), so the number posted is not negative, but the condition
-    is. Decided 2026-12-21 to reject these rows; it replaces the earlier
-    load-and-flag rule.
-  - They are a condition the site really posts (6 of 62 AlaTenn delivery rows
-    per cycle in the 12/19 fixture), not a sign of a broken file, so they
-    don't count toward the limit; otherwise a unit could fail and lose its
-    good rows because of them.
+  - Requirement 4 sends impossible values "for example, negative capacity" to
+    the reject file. We read that literally: a capacity or quantity below zero
+    cannot exist. Scheduled above operating capacity is not impossible: sites
+    really post it. AlaTenn posts 6 of 62 delivery rows per cycle this way in
+    the 12/19 fixture, with available floored at 0 (for example loc 020071:
+    560 / 2113 / 0), several with a `QtyReason` saying the TSP has not
+    specified the capacity.
+  - The assignment itself treats it as a flag: Part 2 asks for a check that
+    *flags* "rows where `scheduled_quantity` is greater than
+    `operating_capacity`", in different words from Part 1's "negative
+    capacity". CLAUDE.md also splits them: quantities are "never" negative,
+    scheduled "should not" exceed capacity.
+  - Rejecting real postings makes the table disagree with the source, and can
+    make the latest-value query wrong: if a later cycle is rejected, an earlier
+    cycle shows as the latest; if every cycle is, the Criterion Estimate is
+    used even though the pipeline posted.
+  - Decided 2026-12-21. Replaces the earlier same-day rule that rejected these
+    rows as negative capacity and excluded them from the reject limit. That
+    exclusion is gone: flags never count toward the limit.
   - `available > capacity` is different: it cannot follow from
     available = capacity - scheduled with scheduled >= 0, so it is rejected.
   - A high reject share points at a changed layout rather than bad rows, and a

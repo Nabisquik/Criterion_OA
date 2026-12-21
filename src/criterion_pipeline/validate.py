@@ -1,14 +1,13 @@
 """Row checks before loading (D-014). Pure: no I/O.
 
 Reject = the row is impossible or unusable and must not reach the table.
-         That includes negative capacity: scheduled above operating capacity,
-         so capacity - scheduled is below zero, even when the site floors the
-         posted available value at 0. Such a row is a condition the site really
-         posts, not a broken file, so it does not count toward the unit's
-         reject limit.
+         "Negative capacity" (requirement 4) means a capacity or quantity that
+         is below zero.
 Flag   = the row is what the site posted but breaks a soft rule. It is loaded
          and reported, because hiding a real posting would make the table
-         disagree with the source (see D-010).
+         disagree with the source (see D-010). Scheduled above operating
+         capacity is such a rule: sites really post it (AlaTenn floors the
+         posted available value at 0).
 """
 
 from __future__ import annotations
@@ -56,15 +55,6 @@ def _reject_reasons(row: NormalizedRow, request: FetchRequest) -> list[str]:
     return reasons
 
 
-def _negative_capacity(row: NormalizedRow) -> str | None:
-    """Scheduled above operating capacity: capacity - scheduled is negative."""
-    cap, sched = row.values["operating_capacity"], row.values["scheduled_quantity"]
-    # Negative inputs are already rejected as negative values; don't report them twice.
-    if cap is not None and sched is not None and sched > cap >= 0:
-        return f"negative capacity: scheduled_quantity {sched:g} exceeds operating_capacity {cap:g}"
-    return None
-
-
 def _flag_reasons(row: NormalizedRow) -> list[str]:
     v = row.values
     cap, sched, avail = (
@@ -73,6 +63,8 @@ def _flag_reasons(row: NormalizedRow) -> list[str]:
         v["operationally_available"],
     )
     reasons = []
+    if cap is not None and sched is not None and sched > cap:
+        reasons.append(f"scheduled_quantity {sched:g} exceeds operating_capacity {cap:g}")
     if None not in (cap, sched, avail) and abs(avail - (cap - sched)) > ARITHMETIC_TOLERANCE:
         reasons.append(
             f"operationally_available {avail:g} != operating_capacity {cap:g}"
@@ -95,12 +87,6 @@ def validate(
         if None not in key and key_counts[key] > 1:
             # Two rows claim the same key and nothing says which is right: keep neither.
             reasons.append(f"duplicate key in file ({key_counts[key]} rows)")
-        negative_capacity = _negative_capacity(row)
-        if negative_capacity:
-            rejects.append(
-                Reject(row, (*reasons, negative_capacity), counts_toward_limit=bool(reasons))
-            )
-            continue
         if reasons:
             rejects.append(Reject(row, tuple(reasons)))
             continue

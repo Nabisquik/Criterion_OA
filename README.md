@@ -51,7 +51,7 @@ adapter   storage    adapter   shared       shared      shared
 | Orchestrate | `run.py` | Failure isolation, counts, summary, exit code (D-018) |
 
 Output of each run, under `data/runs/<run_id>/` (committed). The repository holds
-two full runs: `20261221T184143Z-d618` (first load) and `20261221T184330Z-1a7d`
+two full runs: `20261221T200914Z-4b6e` (first load) and `20261221T231349Z-455d`
 (the re-run straight after it, which inserted and updated nothing):
 
 ```
@@ -96,16 +96,14 @@ the Part 2 sample (`nomination_id`, `date_cycle_id`, ...).
 - **Rejected** (to `rejects.csv`, never loaded): missing key column, wrong type or
   format, value too long, unknown cycle or direction code, negative quantity,
   available greater than operating capacity, a row that is not for the requested
-  gas day / cycle / direction, a key that appears twice in one file, and
-  **negative capacity**: scheduled greater than operating capacity, so capacity -
-  scheduled is below zero. AlaTenn posts these with available shown as 0 (for
-  example 020071: 560 / 2113 / 0); the condition is negative capacity even though
-  the posted number is not.
-- **Flagged** (loaded, listed in `flags.csv`): available != capacity - scheduled.
+  gas day / cycle / direction, and a key that appears twice in one file. We read
+  the assignment's "negative capacity" literally: a capacity or quantity below zero.
+- **Flagged** (loaded, listed in `flags.csv`): scheduled greater than operating
+  capacity, and available != capacity - scheduled. AlaTenn really posts the first
+  (for example 020071: 560 / 2113 / 0, available floored at 0), so rejecting it
+  would hide a real posting. Part 2 of the assignment also treats it as a flag.
 - Rejects never stop a run. A unit with more than 20 % rejects is marked failed and
   none of it is loaded, because that points at a layout change, not at bad rows.
-  Rows rejected only for negative capacity don't count toward that limit: they are
-  real postings, not a broken file.
 
 ### Safe to re-run (D-002, D-003, D-017)
 
@@ -121,9 +119,9 @@ One line per unit, then a summary per pipeline and cycle, then a total. Every li
 carries the `run_id`.
 
 ```
-WARNING run_id=20261221T184143Z-d618 unit pipeline=alatenn gas_day=2026-12-20 cycle=TIM direction=delivery status=loaded rows_parsed=62 inserted=56 updated=0 unchanged=0 rejected=6 flagged=0 raw_file=runs/.../raw/alatenn/2026-12-20/1-TIM_delivery.json
-INFO run_id=20261221T184143Z-d618 summary pipeline=alatenn cycle=TIM units=6 loaded=6 not_available=0 failed=0 rows_parsed=210 inserted=192 updated=0 unchanged=0 rejected=18 flagged=0
-INFO run_id=20261221T184143Z-d618 run finished exit_code=0 units=60 loaded=48 not_available=12 failed=0 rows_parsed=4668 ...
+INFO run_id=20261221T200914Z-4b6e unit pipeline=alatenn gas_day=2026-12-20 cycle=TIM direction=delivery status=loaded rows_parsed=62 inserted=62 updated=0 unchanged=0 rejected=0 flagged=6 raw_file=runs/.../raw/alatenn/2026-12-20/1-TIM_delivery.json
+INFO run_id=20261221T200914Z-4b6e summary pipeline=alatenn cycle=TIM units=6 loaded=6 not_available=0 failed=0 rows_parsed=210 inserted=210 updated=0 unchanged=0 rejected=0 flagged=18
+INFO run_id=20261221T200914Z-4b6e run finished exit_code=0 units=60 loaded=52 not_available=8 failed=0 rows_parsed=5059 ...
 ```
 
 A cycle that is not posted yet is `not_available`, not an error. The exception is

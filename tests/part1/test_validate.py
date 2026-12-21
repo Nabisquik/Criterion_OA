@@ -69,10 +69,6 @@ def _set(field: str, value: Any) -> Callable[[Row], None]:  # noqa: ANN401
             _set("OprAvailCapQty", 65001),
             "operationally_available 65001 exceeds operating_capacity 65000",
         ),
-        (
-            _set("TotalSchdQty", 65001),  # cap 65000: capacity - scheduled = -1
-            "negative capacity: scheduled_quantity 65001 exceeds operating_capacity 65000",
-        ),
         # unknown codes
         (_set("CycleId", 5), "unknown cycle code (CycleId): 5"),  # the site has no code 5
         (_set("CycleId", 0), "unknown cycle code (CycleId): 0"),
@@ -127,10 +123,10 @@ def test_null_quantity_is_loaded_not_rejected() -> None:
     assert valid[0].values["design_capacity"] is None
 
 
-# --- negative capacity: rejected, but not counted toward the unit's limit -------------
+# --- flags: loaded, but reported ------------------------------------------------------
 
 
-def test_real_negative_capacity_rows_are_rejected() -> None:
+def test_real_scheduled_above_capacity_rows_are_loaded_and_flagged() -> None:
     # Read from timely_delivery.json: 6 of its 62 rows have TotalSchdQty > OprCapQty
     # (LocIds 020070, 020071, 080012, 120013, 120014, 120015), each with
     # OprAvailCapQty floored at 0. E.g. 020071 "Hartselle, AL": 560 / 2113 / 0.
@@ -138,8 +134,8 @@ def test_real_negative_capacity_rows_are_rejected() -> None:
     req = request(direction=Direction.DELIVERY)
     rows = normalize_all(parse_postings(fixture_bytes("alatenn/timely_delivery.json")), SPEC, req)
     valid, rejects, flags = validate(rows, req)
-    assert (len(valid), len(rejects), len(flags)) == (56, 6, 0)
-    assert sorted(r.row.values["loc"] for r in rejects) == [
+    assert (len(valid), len(rejects), len(flags)) == (62, 0, 6)
+    assert sorted(f.row.values["loc"] for f in flags) == [
         "020070",
         "020071",
         "080012",
@@ -147,30 +143,22 @@ def test_real_negative_capacity_rows_are_rejected() -> None:
         "120014",
         "120015",
     ]
-    reject = next(r for r in rejects if r.row.values["loc"] == "020071")
-    assert reject.reasons == (
-        "negative capacity: scheduled_quantity 2113 exceeds operating_capacity 560",
+    flag = next(f for f in flags if f.row.values["loc"] == "020071")
+    assert flag.reasons == (
+        "scheduled_quantity 2113 exceeds operating_capacity 560",
+        "operationally_available 0 != operating_capacity 560 - scheduled_quantity 2113",
     )
-    assert not reject.counts_toward_limit  # a real source condition, not a broken file
+    assert flag.row.values["operationally_available"] == 0  # loaded as posted, not recomputed
 
 
-def test_negative_capacity_with_another_problem_counts_toward_the_limit() -> None:
+def test_scheduled_above_capacity_with_a_real_problem_is_rejected() -> None:
     rows = alatenn_rows()
     rows[0].update(TotalSchdQty=70000, LocNm="x" * 151)  # cap 65000, and a name too long
-    _, rejects, _ = run_validation(rows)
-    assert len(rejects[0].reasons) == 2
-    assert rejects[0].reasons[-1].startswith("negative capacity:")
-    assert rejects[0].counts_toward_limit
-
-
-def test_ordinary_reject_counts_toward_the_limit() -> None:
-    rows = alatenn_rows()
-    rows[0]["OprCapQty"] = -1
-    _, rejects, _ = run_validation(rows)
-    assert rejects[0].counts_toward_limit
-
-
-# --- flags: loaded, but reported ------------------------------------------------------
+    valid, rejects, flags = run_validation(rows)
+    assert (len(valid), len(rejects), len(flags)) == (7, 1, 0)
+    # Only the name is a reason: scheduled above capacity is not a reject reason.
+    assert len(rejects[0].reasons) == 1
+    assert rejects[0].reasons[0].startswith("loc_name (LocNm): longer than 150 characters")
 
 
 def test_arithmetic_mismatch_alone_is_flagged() -> None:

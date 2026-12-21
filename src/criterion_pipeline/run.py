@@ -119,9 +119,7 @@ def _parse_and_load(
     run_dir.append_flags(request, result.raw_file, flags)
     result.rejected, result.flagged = len(rejects), len(flags)
 
-    # Negative-capacity rows are rejected but are a real source condition, not a
-    # sign of a broken file, so they don't count toward the limit (D-014).
-    reject_share = sum(r.counts_toward_limit for r in rejects) / len(rows)
+    reject_share = len(rejects) / len(rows)
     if reject_share > settings.reject_threshold:
         # So many bad rows points at a layout change, not at bad data: load nothing.
         result.status = UnitStatus.FAILED
