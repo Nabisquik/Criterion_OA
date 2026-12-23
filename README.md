@@ -258,54 +258,6 @@ A row with a NULL or NaN quantity is reported as "not evaluated". It never passe
 | 2022-12-28 | Receipt | ID1 | 0 | 1,000,000 | 1,000,000 |
 | 2022-12-28 | Delivery | ID1 | 0.312328 | 687,672 | 687,672 |
 
-### README question: what happens when a row is deleted in Postgres, and how should Snowflake handle it?
-
-The incremental sync does not see it. It looks for rows with a new `updated_at`, and a
-deleted row has none. The reconciliation check, which runs after every sync, finds it: it
-lists keys that exist only in Snowflake, names the gas day and exits non-zero.
-
-A person then decides. Our pipeline never deletes from `flow_raw`; a revised posting
-updates the row in place. A delete therefore means a manual fix or a mistake. If it was a
-mistake, restore the row in Postgres. If it was intended, `make sync ARGS=--full` sends
-the complete set of keys, and the procedure marks every production row that is missing
-from it as `IS_DELETED`. Customers read the view `FLOW_RAW_CURRENT`, which hides those rows.
-
-Snowflake uses a soft delete because it keeps the history and can be undone: if the row
-returns to Postgres, the next sync clears the flag. Check sync log in data/sync. tests/test_reconcile.py also tests variations of this question in def test_each_kind_of_difference_is_named()
-
-If deletes became routine, a full export each time would be wasteful. I would record them
-in a tombstone table with a Postgres `AFTER DELETE` trigger, or use change data capture
-(CDC), and send them through the same merge.
-
-### README question: what would change at 500 million rows instead of 50?
-
-The logic would stay: natural key, change-only `updated_at`, and a watermark committed
-with the merge. What changes is how much data each step touches.
-
-- **Export:** Postgres `COPY` to many compressed files of 100 to 250 MB, uploaded in
-  parallel, instead of one file written by Python. The first load would go in gas-day
-  chunks.
-- **Change capture:** at a high write rate I would replace the trigger and the lock with
-  logical replication (CDC). It adds no trigger work to each write and captures deletes.
-- **Merge:** cluster the Snowflake table by `EFF_GAS_DAY` and limit the merge to the gas
-  days in the batch, so it does not scan the whole table.
-- **Reconciliation:** compare a count and a hash per gas day inside each database, and
-  compare rows only for days that differ. Recent days on every run, full history weekly.
-- **Postgres:** partition by `eff_gas_day`. The migration would add a nullable column,
-  backfill in batches and build the index concurrently, because today's version rewrites
-  the table under a lock.
-
-### Known limits
-
-- A delete, or a manual edit of a key column, stays visible to customers until someone
-  runs `--full`.
-- `--full` trusts Postgres. Run against a rebuilt database that holds only 3 gas days, it
-  would hide the older days until they are loaded again.
-- The `SHARE` lock suits one loader with short transactions. With thousands of constant
-  writers I would take the bound from Postgres transaction ids, or use CDC.
-- Change tracking depends on the trigger and the server clock. The sync refuses to start if
-  the trigger is off, and reconciliation catches what slips through.
-
 ## Part 3: sync to Snowflake
 
 ```
@@ -399,6 +351,55 @@ Python files are under `src/criterion_pipeline/sync/`.
 **Checked on a real account instead:** the merge procedure cannot run in `make test`.
 `make verify-sync` runs 32 checks against Snowflake, covering updates, deletes, crashes and
 repairs. All 32 passed on 2026-12-22.
+
+### README question: what happens when a row is deleted in Postgres, and how should Snowflake handle it?
+
+The incremental sync does not see it. It looks for rows with a new `updated_at`, and a
+deleted row has none. The reconciliation check, which runs after every sync, finds it: it
+lists keys that exist only in Snowflake, names the gas day and exits non-zero.
+
+A person then decides. Our pipeline never deletes from `flow_raw`; a revised posting
+updates the row in place. A delete therefore means a manual fix or a mistake. If it was a
+mistake, restore the row in Postgres. If it was intended, `make sync ARGS=--full` sends
+the complete set of keys, and the procedure marks every production row that is missing
+from it as `IS_DELETED`. Customers read the view `FLOW_RAW_CURRENT`, which hides those rows.
+
+Snowflake uses a soft delete because it keeps the history and can be undone: if the row
+returns to Postgres, the next sync clears the flag. Check sync log in data/sync. tests/test_reconcile.py also tests variations of this question in def test_each_kind_of_difference_is_named()
+
+If deletes became routine, a full export each time would be wasteful. I would record them
+in a tombstone table with a Postgres `AFTER DELETE` trigger, or use change data capture
+(CDC), and send them through the same merge.
+
+### README question: what would change at 500 million rows instead of 50?
+
+The logic would stay: natural key, change-only `updated_at`, and a watermark committed
+with the merge. What changes is how much data each step touches.
+
+- **Export:** Postgres `COPY` to many compressed files of 100 to 250 MB, uploaded in
+  parallel, instead of one file written by Python. The first load would go in gas-day
+  chunks.
+- **Change capture:** at a high write rate I would replace the trigger and the lock with
+  logical replication (CDC). It adds no trigger work to each write and captures deletes.
+- **Merge:** cluster the Snowflake table by `EFF_GAS_DAY` and limit the merge to the gas
+  days in the batch, so it does not scan the whole table.
+- **Reconciliation:** compare a count and a hash per gas day inside each database, and
+  compare rows only for days that differ. Recent days on every run, full history weekly.
+- **Postgres:** partition by `eff_gas_day`. The migration would add a nullable column,
+  backfill in batches and build the index concurrently, because today's version rewrites
+  the table under a lock.
+
+### Known limits
+
+- A delete, or a manual edit of a key column, stays visible to customers until someone
+  runs `--full`.
+- `--full` trusts Postgres. Run against a rebuilt database that holds only 3 gas days, it
+  would hide the older days until they are loaded again.
+- The `SHARE` lock suits one loader with short transactions. With thousands of constant
+  writers I would take the bound from Postgres transaction ids, or use CDC.
+- Change tracking depends on the trigger and the server clock. The sync refuses to start if
+  the trigger is off, and reconciliation catches what slips through.
+
 
 
 ## Part 4: MCP server
