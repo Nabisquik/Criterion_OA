@@ -29,11 +29,13 @@ COLUMNS: dict[str, tuple[type, int | None]] = {
     "post_time": (str, 25),
     "loc": (str, 15),
     "loc_name": (str, 150),
+    "loc_segment": (str, 25),
     "loc_zone": (str, 25),
     "loc_purp_desc": (str, 50),
     "loc_qti": (str, 10),
     "loc_qti_desc": (str, 75),
     "meas_basis_desc": (str, 75),
+    "it_desc": (str, 75),
     "design_capacity": (float, None),
     "operating_capacity": (float, None),
     "scheduled_quantity": (float, None),
@@ -123,6 +125,7 @@ def normalize(
             failed.add("loc_qti")
     if spec.purpose_from_request:
         values["loc_purp_desc"] = request.direction.purpose_desc
+    values.update(spec.page_values.get(request.direction, {}))
 
     # flow_raw.scrape_date is `timestamp` (no zone): store UTC wall time.
     values["scrape_date"] = scraped_at.replace(tzinfo=None)

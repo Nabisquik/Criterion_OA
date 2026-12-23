@@ -87,16 +87,21 @@ Part: _ | Goal: _ | Done so far: _
 - `make part2`: reload the sample, then run `sql/part2/0[1-9]_*.sql` in order
 - `make load-sample`: (re)create `criterion_sample` and load the Blue Lake sample
 - `make run`: run the full Part 1 pipeline
+- `make snowflake-setup`: create the Snowflake tables and procedure
+- `make sync` / `make reconcile`: Part 3 sync (then reconcile) / compare only
+- `make verify-sync`: live proof of the sync in throwaway databases
+- `make mcp-setup`: create the MCP server's read-only login (`.env.mcp`)
+- `make ask Q="..."`: ask Claude Code through the MCP server, save the transcript
 - `make test` / `make lint`
 - `make psql`: open a psql shell
 
 ## Layout
 - `docs/`: ASSIGNMENT.md, DECISIONS.md; original PDF in `docs/assignment/`
 - `db/init/`: schema DDL
-- `src/criterion_pipeline/`: Part 1 code
+- `src/criterion_pipeline/`: Part 1 code; `sync/` is Part 3 (export, load, reconcile)
 - `tests/`, `tests/fixtures/`: tests and saved responses
 - `raw/`, `rejects/`: pipeline outputs (one full run is committed)
 - `sql/part2/`: sample data, latest-value query, quality checks, corrected AI query
-- `sql/part3/`: Snowflake DDL, MERGE procedure, reconciliation
-- `mcp_server/`: Part 4
+- `sql/part3/`: Snowflake setup, DDL and MERGE procedure
+- `mcp_server/`: Part 4; its role is in `sql/part4/`, transcripts in `docs/part4/`
 - `ai_history/`: transcripts and PROMPT_LOG.md

@@ -66,16 +66,38 @@ These feed the README and the review call.
     `load_date` moves only when the data did.
 
 ## D-004: Change tracking for the Snowflake sync (Part 3)
-- **Status:** open
+- **Status:** decided
 - **Options:** high-water mark on an `updated_at` column (maintained by trigger);
   row hash comparison; logical replication / CDC.
-- **Decision:**
+- **Decision:** `updated_at timestamptz`, owned by a trigger
+  (`db/init/03_flow_raw_change_tracking.sql`), moved only when a business column
+  changes. Each run exports `low < updated_at <= high`. `high` is
+  `clock_timestamp()` read under a brief `SHARE` lock on `flow_raw`, with a 2 s
+  lock timeout and 5 attempts.
 - **Why:**
+  - The trigger covers every writer, not only `load.py`. An identical re-scrape
+    or a bookkeeping-only update is never exported.
+  - `load_date` is not safe: it is the transaction's start time, so a slow
+    transaction can commit behind the watermark.
+  - The lock waits for open writers, so nothing stamped at or before `high` can
+    still be uncommitted. No overlap has to be guessed.
+  - The loader opens its transaction only after fetching and parsing, so a slow
+    site never holds the lock up. The short timeout lets writers that queued
+    behind the lock request drain between attempts.
+  - Limit: with thousands of constant writers I would take the bound from
+    transaction ids (no lock), or use CDC.
 
 ## D-005: Deletes in Postgres -> Snowflake
-- **Status:** open
+- **Status:** decided
 - **Options:** soft delete flag; tombstone table; periodic full key reconciliation.
-- **Decision:**
+- **Decision:** The incremental sync does not carry deletes. Reconciliation
+  reports keys that exist only in Snowflake and fails. `sync --full` then marks
+  production rows missing from the full export as `is_deleted`. Customers read the
+  view `FLOW_RAW_CURRENT`, which hides them. A row that returns is un-deleted.
+- **Why:** Part 1 never deletes, so a delete is a manual fix or a mistake and a
+  person should look first. A soft delete can be undone. The full export has no
+  upper bound: a row edited while the sync runs would otherwise be missing from
+  the file and be marked deleted by mistake.
 
 ## D-006: Source access per site
 - **Status:** decided
@@ -99,11 +121,12 @@ These feed the README and the review call.
   of the page does not break it. The browser is only the way in.
 
 ## D-007: Column mapping per site
-- **Status:** decided (one item open: Tallgrass `CAP_QTY`)
-- Rule: a column is filled only from a field the site publishes. Everything
-  else stays NULL (`date_cycle_id`, `nomination_id`, `metadata_id`, `tsp_short`,
+- **Status:** decided (added 2026-12-22: Tallgrass `design_capacity`, `loc_segment`,
+  `meas_basis_desc` and `loc_qti_desc`; `it_desc` for both)
+- Rule: a column is filled only from something the site publishes: a field in each
+  row, or a label printed once on the page. Everything else stays NULL (`date_cycle_id`, `nomination_id`, `metadata_id`, `tsp_short`,
   `loc_key`, `source_type_id`, `tsq_sign`, `hourly_cycle_id`, `cycle_num`,
-  `flow_*`, `loc_qti_id`, `loc_qti_short`, `it_*`, `loc_prop`, `loc_segment`,
+  `flow_*`, `loc_qti_id`, `loc_qti_short`, `it_id`, `it_num`, `loc_prop`,
   `storage_*`, ...): those are Criterion-internal codes or not published.
 
 | flow_raw | AlaTenn | Tallgrass | Note |
@@ -117,12 +140,14 @@ These feed the README and the review call.
 | end_eff_gas_day | `EffDateTo` | NULL | date part |
 | post_date, post_time | `PostDate` | `POST_DT`, `POST_TM` | as published (site local time) |
 | loc, loc_name | `LocId`, `LocNm` | `LOC_ID`, `LOC_NM` | |
+| loc_segment | NULL | `LOC_GRP_ID` | AlaTenn publishes no segment, see below |
 | loc_zone | `ZoneNm` | NULL | null in every AlaTenn row seen so far |
 | loc_purp_desc | `LocPurpDescr` | from the request | `Receipt Location` / `Delivery Location` |
 | loc_qti | `LocQtyTypeCode` | from the request | `RPQ` / `DPQ`; the Tallgrass file has no direction column |
-| loc_qti_desc | `LocQtyTypeDescr` | NULL | |
-| meas_basis_desc | `MeasBasisDescr` | NULL | |
-| design_capacity | `DesignCapQty` | NULL | **open:** `CAP_QTY` is not mapped until the grid header confirms it is design capacity |
+| loc_qti_desc | `LocQtyTypeDescr` | page label, by request | `Receipt point(s) quantity` / `Delivery point(s) quantity`, see below |
+| meas_basis_desc | `MeasBasisDescr` | page label | `MMBtu` for both, see below |
+| it_desc | `ItIndDescr` | `IT_IND` | `Yes` / `No`; Tallgrass `Y` / `N` converted, see below |
+| design_capacity | `DesignCapQty` | `CAP_QTY` | confirmed against the site's grid, see below |
 | operating_capacity | `OprCapQty` | `OP_CAP_QTY` | |
 | scheduled_quantity | `TotalSchdQty` | `NET_SCHD_QTY` | D-015 |
 | operationally_available | `OprAvailCapQty` | `OPER_AVAIL_CAP_QTY` | |
@@ -133,6 +158,53 @@ These feed the README and the review call.
 
 - The mapping is data, not code: each adapter declares a `SiteSpec`
   (`src/criterion_pipeline/adapters/*.py`) and `normalize.py` applies it.
+- **Tallgrass `CAP_QTY` is design capacity.** The name does not say which capacity
+  it is, so it stayed unmapped until the site's own grid, which has readable
+  headings, settled it on 2026-12-22:
+  - The grid's "Design Capacity" equals `CAP_QTY` on every row: 248 of 248
+    delivery points and 73 of 73 receipt points. It equals `OP_CAP_QTY` on only
+    132 and 13 of them.
+  - It behaves like a rating: over the 14 cycles loaded it never changed at any of
+    the 321 points, while `OP_CAP_QTY` changed at 72.
+  - It is 0 on 1,750 of 4,480 rows, and 1,470 of those have operating capacity.
+    The 0 is loaded as posted. The site does not say why, so do not read it as
+    "no capacity". Utilization stays on operating capacity (D-010).
+- **Tallgrass `LOC_GRP_ID` is the segment**, the stretch of pipe a point sits on.
+  This entry used to list `loc_segment` as internal or not published. That was
+  wrong for Tallgrass.
+  - The grid's "Loc Segment" equals `LOC_GRP_ID` on every row checked: 248 of 248
+    delivery points and 73 of 73 receipt points.
+  - 99 point names contain their segment number ("... SEG 100 ..."), and all 99
+    match. Each of the 306 points has one segment, in every cycle and direction.
+  - AlaTenn stays NULL: its data, capacity page and location file have no segment.
+    A zone is not a segment, and AlaTenn leaves that blank too.
+  - Do not add up point capacities to get a segment's capacity. Tallgrass posts
+    that on a separate page, which is not scraped.
+- **Tallgrass prints its unit and quantity type on the page, not in the file.**
+  - The page says "Meas Basis Desc: Million BTU's (displayed as Dth)" and labels the
+    direction choice "Receipt/Receipt Location/Receipt point(s) quantity" (and the
+    same for Delivery).
+  - `meas_basis_desc` is stored as `MMBtu`, AlaTenn's spelling of the same unit
+    (1 MMBtu = 1 million BTU = 1 Dth), so both pipelines can be filtered together.
+    `loc_qti_desc` is the label's own text, chosen by the requested direction.
+  - The values are fixed in the adapter, and the layout check at the start of every
+    run requires the exact labels. Reading the label into the rows instead would
+    load a changed unit without anyone noticing.
+  - Cost: a harmless rewording also stops Tallgrass until the label is updated.
+  - `make replay` does not open the page, so it relies on the labels having been the
+    same when the run was made. The committed runs passed the check themselves.
+- **`it_desc` is the interruptible indicator.** `Yes` means at least part of the
+  capacity in use at the point is interruptible (lower priority than firm).
+  - The sites' headings, "IT Desc" (AlaTenn) and "IT" (Tallgrass), are NAESB's
+    abbreviations for "IT Indicator Description" and "IT Indicator".
+  - NAESB's code table pairs `Y` with `Yes` and `N` with `No`, so the Tallgrass
+    code is converted. A blank stays NULL. Any other code rejects the row, because
+    its meaning is unknown. Source: NAESB WGQ 0.4.z1 recommendation (2010),
+    `ns.naesb.org/pdf4/r99033_r96018_r04038_rec_072210_attach1.doc`.
+  - Limits: it does not say how much is interruptible. It never changed at any
+    point over the 14 cycles loaded, and 216 Tallgrass rows say `Y` with nothing
+    scheduled, so it may be a standing setting rather than a per-cycle fact.
+  - `it_id` and `it_num` stay NULL: nothing explains the sample's `it_id = 1`.
 
 ## D-008: Re-running the sample load
 - **Status:** decided
@@ -355,3 +427,79 @@ These feed the README and the review call.
   should not trigger in daily runs; the guards are for backfills and for the
   day the site misbehaves. Failing loudly is right: it is never a legitimate
   answer.
+
+## D-020: Where the watermark lives
+- **Status:** decided
+- **Decision:** In Snowflake (`SYNC_STATE`), updated in the same transaction as
+  the merge.
+- **Why:** The data and the watermark cannot disagree, whatever step a run dies
+  after. A crash "between the merge and the watermark update" cannot happen.
+
+## D-021: Merge rules
+- **Status:** decided
+- **Decision:**
+  - Merge on the natural key (D-002), compared with `IS NOT DISTINCT FROM`.
+  - Update only when one of the 42 value columns `IS DISTINCT FROM` production and
+    the staged version is not older.
+  - The procedure refuses a batch that does not start at the current watermark, or
+    whose staged keys do not match the exported row count.
+- **Why:** `flow_uuid` changes if Postgres is rebuilt; the natural key does not.
+  Snowflake does not enforce UNIQUE, so the procedure has to. Comparing columns is
+  NULL-safe, has no hash collisions and is readable. The refusals block stale,
+  concurrent and half-loaded batches.
+
+## D-022: Failed runs are re-exported, never resumed
+- **Status:** decided
+- **Decision:** Every run has a new `sync_id`, its own stage folder and its own
+  staging rows. A new run ignores what a dead run left and exports from the
+  watermark again.
+- **Why:** Recovery is the normal path, so there is no separate code to get wrong.
+
+## D-023: Export format
+- **Status:** decided
+- **Decision:** gzip CSV. NULL is an empty unquoted field and `''` is `""`. No
+  escape characters. Timestamps are written with 6 digits into `TIMESTAMP_NTZ(6)`,
+  `updated_at` as UTC.
+- **Why:** Easy to inspect, and every type risk has an explicit rule instead of
+  automatic detection. PUT and COPY cannot bind a stage path as a parameter; the
+  only value placed there is our own `sync_id`, checked against a strict pattern.
+
+## D-024: Reconciliation
+- **Status:** decided
+- **Decision:** Compare every row and business column in Python, and print counts
+  and totals per pipeline and gas day. Rows changed after the watermark are
+  `pending`, and fail the check once older than `SYNC_MAX_LAG_MINUTES` (60).
+  `make sync` runs it after every sync. `sync --full` is the repair.
+- **Why:** Totals hide errors that cancel out, and 5,530 rows are cheap to
+  compare. The age limit stops a stalled sync from looking healthy.
+
+## D-025: Snowflake access
+- **Status:** decided
+- **Decision:** A service user with key-pair login. `CRITERION_SYNC` owns the
+  schemas of one database. `CRITERION_READER` can read only `FLOW_RAW_CURRENT`.
+  All settings come from environment variables.
+- **Why:** No password to leak, and service users cannot use one. Customers never
+  see staging or deleted rows.
+
+## D-026: Database access of the MCP server (Part 4)
+- **Status:** decided
+- **Decision:** A separate role, `criterion_mcp`, with `SELECT` on `flow_raw` only.
+  `make mcp-setup` creates it and writes a generated password to `.env.mcp`. Three
+  fixed queries; no tool accepts SQL. The server refuses a login that can write.
+- **Why:** The guarantee must not depend on the model or on our own code. A separate
+  file keeps the admin password out of the server and out of the client's config.
+
+## D-027: What "most constrained" means (Part 4)
+- **Status:** decided
+- **Context:** On Tallgrass, 110 of 235 rated delivery points are at exactly 100 %
+  (2026-12-21, ID1). At 42 of them the posted capacity changed within three gas days and
+  equalled the scheduled quantity in every cycle.
+- **Options:** rank by utilization (D-010) or by lowest available capacity; show those 42
+  mixed in, hide them, or list them apart.
+- **Decision:** Rank by utilization of the latest cycle, ties by operating capacity. List
+  the 42 as their own group. Points with capacity 0 are not ranked, but listed when gas is
+  scheduled there. Always return full counts.
+- **Why:** Lowest available capacity favours tiny meters. Hiding points would act on a
+  guess: that the 42 follow a posting convention is our inference, not published.
+- **To check with a domain expert:** whether Tallgrass sets capacity to the nominations at
+  these points.

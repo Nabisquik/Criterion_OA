@@ -1,4 +1,4 @@
-"""Command line: `python -m criterion_pipeline run` (what `make run` calls)."""
+"""Command line: `python -m criterion_pipeline <command>` (what the Makefile calls)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from dataclasses import replace
 from datetime import datetime
 
-from criterion_pipeline.config import ConfigError, Settings
+from criterion_pipeline.config import ConfigError, Settings, SnowflakeSettings
 from criterion_pipeline.run import EXIT_NOT_STARTED, replay, run
 
 
@@ -21,7 +21,28 @@ def _parser() -> argparse.ArgumentParser:
     )
     replay_cmd = commands.add_parser("replay", help="re-load the raw files of an earlier run")
     replay_cmd.add_argument("--run", required=True, dest="run_id", help="run id under data/runs/")
+    sync_cmd = commands.add_parser("sync", help="send new and changed rows to Snowflake")
+    sync_cmd.add_argument(
+        "--full",
+        action="store_true",
+        help="send every row and mark rows missing from Postgres as deleted (repair)",
+    )
+    commands.add_parser("reconcile", help="compare Postgres and Snowflake row by row")
+    commands.add_parser("snowflake-setup", help="create the Snowflake tables and procedure")
     return parser
+
+
+def _snowflake_command(args: argparse.Namespace, settings: Settings) -> int:
+    # Imported here so that Part 1 does not load the Snowflake driver.
+    from criterion_pipeline.sync.reconcile import reconcile
+    from criterion_pipeline.sync.run import deploy, sync
+
+    snowflake = SnowflakeSettings.from_env()
+    if args.command == "sync":
+        return sync(settings, snowflake, full=args.full)
+    if args.command == "reconcile":
+        return reconcile(settings, snowflake)
+    return deploy(settings, snowflake)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings.from_env()
         if args.command == "replay":
             return replay(settings, args.run_id)
+        if args.command in ("sync", "reconcile", "snowflake-setup"):
+            return _snowflake_command(args, settings)
         if args.pipelines:
             names = tuple(p.strip() for p in args.pipelines.split(",") if p.strip())
             settings = replace(settings, pipelines=names)

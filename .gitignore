@@ -1,5 +1,6 @@
 # Secrets
 .env
+.env.mcp
 .claude/settings.local.json
 
 # Python
@@ -9,6 +10,4 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Pipeline output (data/runs/<run_id>/: raw responses, rejects, flags, logs) is
-# NOT ignored: the submission includes full runs (D-013).
 

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "criterion-flow": {
+      "command": "uv",
+      "args": ["run", "--no-sync", "--env-file", ".env.mcp", "python", "-m", "mcp_server"]
+    }
+  }
+}
