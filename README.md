@@ -1,78 +1,45 @@
-# Criterion data engineer take-home
+# Data Engineering Pipeline OA
 
-Design decisions are recorded one by one in [docs/DECISIONS.md](docs/DECISIONS.md)
-(referred to below as D-001, D-002, ...). This README covers setup, then each
-part with the answers to its README questions.
+This README covers Design, Decisions, and outputs with the answers assignment README questions. Setup to run is in SETUP.md
 
-## Setup
-
-Needs Docker, [uv](https://docs.astral.sh/uv/) and `make`.
-
-```sh
-cp .env.example .env      # then set a password
-make setup                # Python packages + Chromium for Playwright
-make up                   # Postgres 16 in Docker; creates pipeline.flow_raw
-make migrate              # only for a database created before Parts 1 and 3 existed
-make test                 # all tests (offline; the database tests need `make up`)
-make lint
-```
-
-## Part 1: scrape two pipelines into `pipeline.flow_raw`
-
-```sh
-make run                              # both pipelines, last 3 gas days
-make run ARGS="--pipelines alatenn"   # one pipeline
-make replay RUN=<run_id>              # re-load a run's saved raw files, no network
-```
-
-Exit code: `0` everything loaded (or was not posted yet), `1` at least one unit
-failed, `2` configuration or database not usable (nothing fetched).
-
-### What a run does
-
-The unit of work is one **pipeline + gas day + cycle + direction**: one request,
-one raw file, one database transaction, one log line. A run is
-2 pipelines x 3 gas days x 5 cycles x 2 directions = 60 units, about two minutes
-with a 1.5 s pause between requests.
+## Overview
 
 ```
-fetch -> save raw -> parse -> normalize -> validate -> load
-adapter   storage    adapter   shared       shared      shared
+ AlaTenn (JSON) ──────┐
+                      ├─> Part 1: scraper ─> Postgres flow_raw ─┬─> Part 3: sync ─> Snowflake ─> customers
+ Tallgrass (file) ────┘                                         │
+                                                                └─> Part 4: MCP server ─> AI assistant
+
+ Blue Lake sample ─> separate Postgres database ─> Part 2: quality checks and queries
 ```
 
-| Step | Module | Notes |
-|---|---|---|
-| Gas days | `gasday.py` | Current gas day D (9:00 Central start) and the two before it (D-012) |
-| Fetch, parse | `adapters/alatenn.py`, `adapters/tallgrass.py` | Site-specific only. No mapping, no validation, no SQL |
-| Save raw | `storage.py` | Written before parsing, never overwritten (D-013) |
-| Normalize | `normalize.py` | One mapping for every site, driven by each adapter's `SiteSpec` |
-| Validate | `validate.py` | Rejects and flags, with reasons (D-014) |
-| Load | `load.py` | Upsert on the natural key (D-002, D-003) |
-| Orchestrate | `run.py` | Failure isolation, counts, summary, exit code (D-018) |
+Three ideas run through all four parts:
 
-Output of each run, under `data/runs/<run_id>/` (committed). The repository holds
-two full runs: `20261223T043222Z-6a53` (first load) and `20261223T043520Z-ee89`
-(the re-run straight after it, which inserted and updated nothing):
+- **One key per row.** Pipeline, location, direction, gas day and cycle identify a row
+  everywhere: in Postgres, in the sync and in Snowflake. This is what makes re-runs safe.
+- **Match the source.** Values are stored as the site posts them. What a site does not
+  publish stays NULL.
+- **Fail loudly.** Errors are logged and give a non-zero exit code.
+
+## Part 1: scraper
 
 ```
-raw/<pipeline>/<gas_day>/<cycle_id>-<CYC>_<direction>.<json|tsv>   one per unit
-rejects.csv     rows kept out of the table, with source file, line and reasons
-flags.csv       rows loaded but breaking a soft rule
-manifest.json   per-unit status, counts, sha256 of the raw file
-run.log         the log below
+fetch ─> save raw file ─> parse ─> normalize ─> validate ─> load into flow_raw
+└──── one adapter per site ────┘   └────────── shared by all sites ─────────┘
+                                                   │
+                                                   ├─> rejects.csv  (not loaded)
+                                                   └─> flags.csv    (loaded, but unusual)
 ```
 
-### How each site is read (D-006)
-
-- **AlaTenn (Quorum).** The page's grid is filled by a JSON endpoint that takes
-  the page's own filter fields and filters on the server. The adapter calls it
-  directly with `requests`. No browser.
-- **Tallgrass.** There is no JSON endpoint, and an Incapsula JavaScript challenge
-  blocks plain HTTP. Playwright (headless Chromium) passes the challenge once;
-  the adapter then sends the form's **Download** request for each gas day, cycle
-  and Receipt/Delivery choice, and gets a tab-separated file with named columns.
-  It never clicks through the page or parses the rendered grid, so a restyle
-  does not break it.
+| Decision | Why |
+|---|---|
+| **AlaTenn through its JSON endpoint, Tallgrass through its file download** (D-006) | Both are sturdier than reading the page's HTML. Tallgrass needs a headless browser only to get past its bot check |
+| **One small adapter per site, everything else shared** | A third pipeline means one new adapter and its registration, not a new scraper |
+| **Raw files are saved before parsing and never overwritten** (D-013) | Every row can be traced to its source file, and a run can be reloaded without asking the site again |
+| **Load with an upsert on the key** (D-002, D-003) | Running twice creates no duplicates. A revised posting updates the row in place, and an unchanged one writes nothing |
+| **Reject the impossible, flag the unusual** (D-014) | A negative capacity cannot be real, so it is rejected. AlaTenn really does post scheduled gas above capacity, so that is loaded and flagged |
+| **Fill a column only from something the site publishes or we requested** (D-007) | A wrong value is worse than a missing one |
+| **A failed unit does not stop the others** (D-018) | One site being down must not cost the other site's data. The exit code still reports it |
 
 ### Mapping choices (D-007)
 
@@ -111,73 +78,47 @@ The evidence behind the less obvious choices is in [D-007](docs/DECISIONS.md).
 | `file_name` | raw file path | raw file path | Set by the pipeline, so every row can be traced to its source file |
 | `flow_uuid`, `load_date` | database default | database default | Row ID and load time |
 
-**Columns that stay NULL for both sites**
 
-| `flow_raw` column | Reason |
+## Main code
+
+The important files, in the order they are used. All paths are under `src/criterion_pipeline/`.
+
+| File | Its job | Main function |
+|---|---|---|
+| `run.py` | Runs every step in order and keeps one failure from stopping the rest | `run` |
+| `gasday.py` | Works out the last 3 gas days (a gas day starts at 9:00 Central) | `gas_day_window` |
+| `adapters/alatenn.py` | Gets AlaTenn's data from its JSON endpoint and reads it | `parse_postings` |
+| `adapters/tallgrass.py` | Gets Tallgrass's file through a headless browser and reads it | `parse_download` |
+| `storage.py` | Saves the raw files, rejects, flags and run summary | `RunDir` |
+| `normalize.py` | Maps each site's fields to the `flow_raw` columns | `normalize` |
+| `validate.py` | Rejects impossible rows and flags unusual ones | `validate` |
+| `load.py` | Loads rows into Postgres without creating duplicates | `upsert` |
+
+### Outside `src/`
+
+| File | Its job |
 |---|---|
-| `date_cycle_id`, `nomination_id`, `metadata_id`, `loc_key` | Look like Criterion's own IDs. We could imitate the sample's pattern, but a wrong ID could clash with a real one |
-| `tsp_short`, `flow_id`, `loc_qti_id`, `it_id`, `source_type_id`, `tsq_sign` | Look like Criterion lookup codes. The sample shows values but not what they mean |
-| `cycle_num`, `hourly_cycle_id` | Not published. In the sample, `cycle_num` repeats `cycle_id` and `hourly_cycle_id` is always 9 |
-| `flow_short` | The sample uses `BD`, but its code list is not given. AlaTenn's nearest field is a plain `D` or `R` |
-| `loc_qti_short` | Would only repeat `loc_qti` |
-| `loc_prop` | Meaning unconfirmed: Tallgrass has two location codes (`LOC_ID`, `DRN_NO`) and it is not clear which belongs here |
-| `end_eff_gas_day_time` | AlaTenn publishes a time in `EffDateTo`, but the sample leaves this empty. Kept in the raw file |
-| `no_notice_quantity` | Tallgrass posts it on another page, per day, with no cycle or direction, so it does not fit these rows |
-| `storage_capacity`, `storage_quantity`, `storage_pct_full` | Tallgrass posts storage by service, not by location. Nothing in the AlaTenn data |
-| `cap_type_desc`, `it_num`, `design_description` | No matching field on either site, and empty in the sample |
+| `db/init/01_flow_raw.sql` | Creates the `flow_raw` table, copied unchanged from the assignment |
+| `db/init/02_flow_raw_natural_key.sql` | Adds the unique key that makes duplicates impossible |
+| `scripts/probe.py` | Early exploration of both sites. Not used by the pipeline |
+| `scripts/capture_fixtures.py` | Saved the real site responses that the tests use. Already run once |
 
-Tallgrass's "Best Available" cycle option is never requested: it only repeats
-whichever cycle is latest.
+## Tests
 
-### Validation (D-014)
+134 test cases in `tests/part1/`. They never contact the live sites. The adapter, validation and
+load tests use real responses saved in `tests/fixtures/`, and their expected values were read from
+those files by eye. The runner tests use a made-up site.
 
-- **Rejected** (to `rejects.csv`, never loaded): missing key column, wrong type or
-  format, value too long, unknown cycle or direction code, negative quantity,
-  available greater than operating capacity, a row that is not for the requested
-  gas day / cycle / direction, and a key that appears twice in one file. We read
-  the assignment's "negative capacity" literally: a capacity or quantity below zero.
-- **Flagged** (loaded, listed in `flags.csv`): scheduled greater than operating
-  capacity, and available != capacity - scheduled. AlaTenn really posts the first
-  (for example 020071: 560 / 2113 / 0, available floored at 0), so rejecting it
-  would hide a real posting. Part 2 of the assignment also treats it as a flag.
-- Rejects never stop a run. A unit with more than 20 % rejects is marked failed and
-  none of it is loaded, because that points at a layout change, not at bad rows.
-
-### Safe to re-run (D-002, D-003, D-017)
-
-`flow_raw` has a unique constraint on
-`(tsp, loc, loc_qti, eff_gas_day, cycle_id)` and the load is
-`INSERT ... ON CONFLICT DO UPDATE ... WHERE values differ`. Running twice inserts
-nothing and updates nothing. A cycle the site revises is updated in place and keeps
-its `flow_uuid`; the earlier values remain in that earlier run's raw file.
-
-### Logging
-
-One line per unit, then a summary per pipeline and cycle, then a total. Every line
-carries the `run_id`.
-
-```
-INFO run_id=20261223T043222Z-6a53 unit pipeline=alatenn gas_day=2026-12-20 cycle=TIM direction=delivery status=loaded rows_parsed=62 inserted=62 updated=0 unchanged=0 rejected=0 flagged=6 raw_file=runs/.../raw/alatenn/2026-12-20/1-TIM_delivery.json
-INFO run_id=20261223T043222Z-6a53 summary pipeline=alatenn cycle=TIM units=6 loaded=6 not_available=0 failed=0 rows_parsed=210 inserted=210 updated=0 unchanged=0 rejected=0 flagged=18
-INFO run_id=20261223T043222Z-6a53 run finished exit_code=0 units=60 loaded=58 not_available=2 failed=0 rows_parsed=5530 ...
-```
-
-A cycle that is not posted yet is `not_available`, not an error. The exception is
-Timely, which is posted the day before and must exist for every day in the window.
-
-### Tests
-
-`make test`. Tests never touch the network: they run against real responses saved
-in `tests/fixtures/` ([how they were captured](tests/fixtures/README.md)). Expected
-values were read from those files, not from the code's output.
-
-| File | Covers |
-|---|---|
-| `tests/part1/test_gasday.py` | 9:00 Central boundary, daylight-saving days, the 3-day window |
-| `tests/part1/test_alatenn.py`, `test_tallgrass.py` | Parsing, not-posted responses, layout drift, block page, mapping to `flow_raw` |
-| `tests/part1/test_validate.py` | One case per reject reason; flags; duplicates |
-| `tests/part1/test_load.py` | Load twice = no duplicates; revision updates in place; the constraint |
-| `tests/part1/test_run.py` | 60-unit coverage, raw saved before parse, one site down, exit codes, log lines, replay |
+| Test file | Cases | What it tests | Code covered |
+|---|---:|---|---|
+| `test_config.py` | 8 | Settings are read correctly, and bad ones are refused | `config.py` |
+| `test_gasday.py` | 14 | The right gas days are picked | `gasday.py` |
+| `test_alatenn.py` | 15 | AlaTenn responses are read and mapped correctly | `adapters/alatenn.py`, `normalize.py` |
+| `test_tallgrass.py` | 36 | Tallgrass files are read and mapped correctly | `adapters/tallgrass.py`, `normalize.py` |
+| `test_validate.py` | 33 | Bad rows are rejected, unusual ones flagged | `validate.py`, `normalize.py` |
+| `test_load.py` | 11 | Loading is safe to repeat, on a real Postgres | `load.py`, `02_flow_raw_natural_key.sql` |
+| `test_run.py` | 17 | The whole run: files, failures, exit codes, logs | `run.py`, `storage.py`, `log.py` |
+| `helpers.py` | | Not a test: loads fixtures and builds requests and rows for the others | |
 
 ### README question: how would you find out the morning a site changes its layout, and what would you do?
 
@@ -216,65 +157,63 @@ per unit, so a quieter change (row count per cycle dropping well below the usual
 Nothing wrong reaches the table in the meantime: a failed unit loads no rows, and
 yesterday's rows for other cycles stay as they were.
 
-### Adding a third pipeline
+## Part 2: data quality and the AI query
 
-One file in `src/criterion_pipeline/adapters/` with `fetch`, `parse` and a
-`SiteSpec` (field map, cycle codes, date formats), and one line in `REGISTRY`
-(`adapters/__init__.py`). Normalizing, validating, loading, logging and the raw
-file layout need no change.
-
-### Known limits
-
-- Tallgrass posts a design capacity of 0 at many points that do have operating
-  capacity. It is loaded as posted, so do not divide by it (D-007).
-- `post_time` is stored as the site publishes it (site local time); `scrape_date`
-  is UTC.
-- Tallgrass rows have no direction column, so direction rests on the request. The
-  guards in D-019 cover the one failure mode observed.
-- No alert on unusual row counts yet (see above).
-
-## Part 2: data quality and the AI-written query
-
-```sh
-make part2     # reload the Blue Lake sample, then run every Part 2 query on it
+```
+sample file ─> criterion_sample ─┬─> latest value per location, direction and gas day
+                                 ├─> 18 quality checks
+                                 └─> corrected version of the AI's query
 ```
 
-The sample goes into its own database, `criterion_sample`, so it never mixes with the
-scraped data (D-001, D-008).
-
-| File in `sql/part2/` | What it does |
+| Decision | Why |
 |---|---|
-| `01_profile.sql` | Describes the sample; passes or fails nothing |
-| `02_latest_value.sql` | Task 1: latest value per location, direction and gas day |
-| `03_quality_checks.sql` | Task 2: 18 checks, each listed even when it finds nothing |
-| `04_corrected_ai_query.sql` | Task 3: the corrected query |
-| `ai_query_review_demos.sql` | Task 3: shows each problem of the AI's query. Not run by `make part2`, because one demo fails on purpose; the command is in its header |
+| **The sample has its own database** (D-001) | Sample rows can never mix with scraped data or reach Snowflake |
+| **"Latest" goes by cycle order, not by scrape time** (D-011) | Later cycles replace earlier ones. In the sample, two cycles share one scrape time, so time cannot order them |
+| **Criterion's own estimate is only a fallback** | A real pipeline posting always wins over an estimate |
+| **Utilization is scheduled / operating capacity** (D-010) | The AI's query had it upside down. It is empty when capacity is 0, so one row cannot stop the report |
+| **Receipt and delivery stay separate** (D-011) | They are different capacities. The AI's query kept one and silently dropped the other |
+| **"Last 3 gas days" ends at the newest day in the data** (D-009) | Using today's date returns nothing on historical data |
 
-### Task 1: latest value
+As written, the query returns **no rows at all** on this sample. Once its dates are fixed,
+it stops with a **division by zero** error. The other problems only show after that.
 
-The latest cycle wins: Timely < Evening < ID1 < ID2 < ID3. A Criterion Estimate is used
-only when no pipeline cycle exists for that location, direction and gas day.
+## Main code
 
-| Gas day | Direction | Cycle | Operating capacity | Scheduled | Available |
-|---|---|---|---:|---:|---:|
-| 2022-12-27 | Receipt | ID3 | 1,000,000 | 0 | 1,000,000 |
-| 2022-12-27 | Delivery | ID3 | 1,000,000 | 520,417 | 479,583 |
-| 2022-12-28 | Receipt | ID1 | 1,000,000 | 0 | 1,000,000 |
-| 2022-12-28 | Delivery | ID1 | 1,000,000 | 312,328 | 687,672 |
+All paths are under `sql/part2/`. `make part2` loads the sample and runs files 01 to 04 in order.
 
-The rule matters on 2022-12-28: the sample also has an estimate of 520,417 for delivery,
-far from the 312,328 the pipeline posted.
+| File | Its job |
+|---|---|
+| `00_sample_flow_records.sql` | The Blue Lake sample from the assignment, 15 rows |
+| `01_profile.sql` | Describes the sample. Passes or fails nothing |
+| `02_latest_value.sql` | Task 1: the latest value per location, direction and gas day |
+| `03_quality_checks.sql` | Task 2: 18 quality checks, each listed even when it finds nothing |
+| `04_corrected_ai_query.sql` | Task 3: the AI's query with its mistakes fixed |
+| `ai_query_review_demos.sql` | Task 3: shows each mistake in the AI's query. Run by hand |
 
-### Task 2: what the quality checks found
+## Tests
 
-| Required check | Findings |
-|---|---:|
-| Available is not capacity minus scheduled | 0 |
-| Scheduled is greater than capacity | 0 |
-| Duplicate `nomination_id` | 0 |
-| Missing values in key columns | 0 |
-| Gas day missing a direction | 0 |
-| Gas day missing a cycle | **7** |
+78 test cases in `tests/part2/`, on a real Postgres. Expected values were worked out by hand from
+the rules, not copied from the queries' output.
+
+| Test file | Cases | What it tests | Main cases |
+|---|---:|---|---|
+| `test_latest_value.py` | 18 | `02_latest_value.sql` picks the right row | The latest cycle wins, whatever the insert order. An estimate is used only when no pipeline cycle exists. Ties are settled the same way every time. Pipelines and directions are never mixed. Unknown cycles and rows with a missing key are left out |
+| `test_quality_checks.py` | 56 | `03_quality_checks.sql` finds what it should, and nothing else | Clean data gives no findings. Each of the 18 checks is triggered by breaking one thing. Near misses, such as rounding noise, are not reported. A gas day with no rows at all is still noticed |
+| `test_sample_golden.py` | 4 | Files 01 to 03 on the real sample | 15 rows load, the profile runs, and the latest values and findings match the answers worked out by hand |
+| `helpers.py` | | Not a test: builds valid rows for the others to break | |
+
+**Not covered by automated tests:** `04_corrected_ai_query.sql`. It was checked by running it on
+the sample.
+
+For the main quality checks listed in the assignment, it's all in  sql/part2/03_quality_checks.sql.
+| Requirement | Check | Lines | Condition | Found in sample |
+|---|---|---|---|---:|
+| `operationally_available` does not equal `operating_capacity - scheduled_quantity` | **R1** `available_mismatch` | [130-148](sql/part2/03_quality_checks.sql#L130-L148) | Difference is more than 0.001 | 0 |
+| `scheduled_quantity` is greater than `operating_capacity` | **R2** `scheduled_exceeds_capacity` | [150-167](sql/part2/03_quality_checks.sql#L150-L167) | Scheduled is above capacity by more than 0.001 | 0 |
+| Duplicate `nomination_id` values | **R3** `duplicate_nomination_id` | [169-179](sql/part2/03_quality_checks.sql#L169-L179) | Same ID on more than one row | 0 |
+| Missing values in key columns | **R4** `missing_key_value` | [181-199](sql/part2/03_quality_checks.sql#L181-L199) | NULL or blank in any of 9 columns | 0 |
+| Gas days missing a direction | **R5** `missing_direction` | [241-254](sql/part2/03_quality_checks.sql#L241-L254) | An expected direction has no pipeline cycles that day | 0 |
+| Gas days missing a cycle | **R5** `missing_cycle` | [256-276](sql/part2/03_quality_checks.sql#L256-L276) | The direction was posted, but a cycle from 1 to 5 is absent | 7 |
 
 **The seven missing cycles** (one location, both directions):
 
@@ -297,11 +236,6 @@ cycles and duplicate keys. Two of them found something:
 
 A row with a NULL or NaN quantity is reported as "not evaluated". It never passes silently.
 
-### Task 3: review of the AI's query
-
-As written, the query returns **no rows at all** on this sample. Once its dates are fixed,
-it stops with a **division by zero** error. The other problems only show after that.
-
 | # | Problem | Effect on the results |
 |---|---|---|
 | 1 | The window starts from `CURRENT_DATE` | 0 rows on any data that is not from this week |
@@ -315,9 +249,6 @@ it stops with a **division by zero** error. The other problems only show after t
 | 9 | Shows only its own calculated availability | Hides cases where the pipeline posted a different number |
 | 10 | `CURRENT_DATE` follows the user's time zone | Two people can get different days from the same query |
 
-Problems 1 to 8 are errors; 9 and 10 are judgment calls. Problems 7 to 9 do not occur in
-the sample, so their demos add or change a row and then roll it back.
-
 **The corrected query** returns one row per pipeline, location, direction and gas day:
 
 | Gas day | Direction | Cycle | Utilization | Posted available | Calculated available |
@@ -326,163 +257,6 @@ the sample, so their demos add or change a row and then roll it back.
 | 2022-12-27 | Delivery | ID3 | 0.520417 | 479,583 | 479,583 |
 | 2022-12-28 | Receipt | ID1 | 0 | 1,000,000 | 1,000,000 |
 | 2022-12-28 | Delivery | ID1 | 0.312328 | 687,672 | 687,672 |
-
-Three choices the original left open:
-
-- **"Last 3 gas days"** ends at the newest gas day in the table, not today, so it also works
-  on historical data (D-009). A live report would use today's gas day instead.
-- **Utilization** is scheduled / operating capacity, and empty when capacity is 0 (D-010).
-- **"Latest"** follows the same rules as Task 1, so the two queries agree (D-011).
-
-### Tests
-
-`tests/part2/` covers the latest-value query and the quality checks, on made-up rows and on
-the real sample, with expected values worked out by hand. The corrected query has no
-automated test: it was checked by running it on the sample.
-
-## Part 3: keep Snowflake in sync with Postgres
-
-```sh
-make sync                    # send new and changed rows, then reconcile
-make sync ARGS=--full        # repair: send everything, apply deletes, then reconcile
-make reconcile               # compare only
-make verify-sync             # prove the behaviour in throwaway databases
-```
-
-Exit code: `0` synced and matching, `1` the sync failed or the two sides differ,
-`2` configuration or a database not usable.
-
-### Snowflake setup
-
-1. Create a key pair outside the repository, and add the private key to `.env`:
-
-   ```sh
-   mkdir -p ~/.snowflake
-   openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out ~/.snowflake/criterion_key.pem
-   printf '\nSNOWFLAKE_PRIVATE_KEY=%s\n' "$(openssl pkcs8 -topk8 -nocrypt -in ~/.snowflake/criterion_key.pem -outform DER | base64 -w0)" >> .env
-   ```
-
-2. Set `SNOWFLAKE_ACCOUNT` in `.env` (`<orgname>-<accountname>`). The other names default
-   to what the setup script creates.
-3. Print the public key, paste it into a worksheet copy of `sql/part3/00_setup.sql`,
-   and run that worksheet once as `ACCOUNTADMIN`:
-
-   ```sh
-   openssl rsa -in ~/.snowflake/criterion_key.pem -pubout -outform DER | base64 -w0
-   ```
-
-4. `make migrate` (existing Postgres volumes only), then `make snowflake-setup`.
-
-### How it works
-
-```
-read watermark -> fix upper bound -> export CSV -> PUT -> COPY into staging -> CALL MERGE_FLOW_RAW
- (Snowflake)       (Postgres)
-```
-
-**How sent rows are tracked (D-004, D-020).** A Postgres trigger sets `updated_at` when
-a business column of a row changes, and only then, so an identical re-scrape is never
-sent. Each run exports `watermark < updated_at <= upper bound`. The watermark is stored
-in Snowflake and saved in the same transaction as the merge.
-
-**Why no change is lost.** The upper bound is the Postgres clock, read under a brief
-`SHARE` lock. The lock waits until no writer is open, so a transaction that commits late
-cannot end up behind the watermark. The loader opens its transaction only after the
-site has been fetched and parsed, so the wait is short; if the table stays busy the run
-gives up after five attempts of 2 s and changes nothing.
-
-**The merge (D-021).** `MERGE_FLOW_RAW` keeps the latest version of each natural key in
-staging, updates a row only if one of its 42 value columns `IS DISTINCT FROM` production,
-and inserts new rows. It refuses a batch that starts at an outdated watermark or that is
-incomplete.
-
-**Safe to re-run (D-022).** Nothing is resumed. A run that dies before the merge commits
-leaves the watermark where it was, and the next run exports the same changes again. After
-the commit there is nothing left to do.
-
-**Reconciliation (D-024).** Compares every row and business column, not only totals, and
-prints counts and totals per pipeline and gas day. Rows changed since the last sync are
-`pending`, not errors, until they are older than `SYNC_MAX_LAG_MINUTES` (60). In
-production `make reconcile` should also have its own schedule: the check inside
-`make sync` cannot report that `make sync` stopped running.
-
-**Logs.** `data/sync/<sync_id>/sync.log` locally, and one row per run in the Snowflake
-table `SYNC_RUNS` (window, rows exported, staged, inserted, updated, deleted, status).
-
-| File | What it is |
-|---|---|
-| `db/init/03_flow_raw_change_tracking.sql` | `updated_at` and its trigger |
-| `sql/part3/00_setup.sql` | Warehouse, database, roles, service user |
-| `sql/part3/01_tables.sql` | Tables, customer view, stage, file format |
-| `sql/part3/02_merge_procedure.sql` | The merge procedure |
-| `src/criterion_pipeline/sync/` | Export, load, orchestration, reconciliation |
-
-### Tests
-
-`make test` covers the Python side offline: the trigger, late commits, the export format,
-a crash after every step, and the reconciliation. It cannot run the Snowflake procedure.
-`make verify-sync` does, on a real account.
-
-### Verification on a real Snowflake account (2026-12-22)
-
-`make sync` twice on the scraped data. The first run sends all 5,530 rows, the second
-sends nothing, and both sides match after each:
-
-```
-INFO run_id=20261223T043458Z-7e8e sync finished status=succeeded mode=incremental window_low="" window_high="2026-12-23 04:34:58.835263" exported=5530 staged=5530 inserted=5530 updated=0 deleted=0 unchanged=0
-INFO run_id=20261223T043507Z-879f reconcile finished result=match watermark="2026-12-23 04:34:58.835263" postgres_rows=5530 snowflake_rows=5530 differences=0 pending=0 oldest_pending_minutes=0 max_lag_minutes=60
-INFO run_id=20261223T043511Z-5fb5 sync finished status=succeeded mode=incremental window_low="2026-12-23 04:34:58.835263" window_high="2026-12-23 04:35:11.930716" exported=0 staged=0 inserted=0 updated=0 deleted=0 unchanged=0
-INFO run_id=20261223T043517Z-4a7c reconcile finished result=match watermark="2026-12-23 04:35:11.930716" postgres_rows=5530 snowflake_rows=5530 differences=0 pending=0 oldest_pending_minutes=0 max_lag_minutes=60
-```
-
-`make verify-sync`, all 32 checks (about a minute). The data is the saved AlaTenn Timely
-posting, 70 rows. A pair such as `(1, 2)` is the exit code and the number of differences
-reported:
-
-| Result | Scenario | Observed |
-|---|---|---|
-| PASS | Clean first run | exit 0, succeeded: exported 70, inserted 70, updated 0, deleted 0 |
-| PASS | Reconcile after it | 0 |
-| PASS | Same data scraped again, second sync | succeeded: exported 0, inserted 0, updated 0, deleted 0 |
-| PASS | One value changed, 504 to 600 | succeeded: exported 1, inserted 0, updated 1, deleted 0 |
-| PASS | The new value is in Snowflake | 600.0 |
-| PASS | Value changed to NULL | succeeded: exported 1, inserted 0, updated 1, deleted 0 |
-| PASS | Value changed from NULL | succeeded: exported 1, inserted 0, updated 1, deleted 0 |
-| PASS | Empty string stays an empty string, NULL stays NULL | ('', None) |
-| PASS | Quotes, comma, backslash, newline, accent, trailing space survive | True |
-| PASS | Numbers keep their precision | ('0.07', True, '9223372036854775807') |
-| PASS | Timestamps are identical, read from another time zone | True |
-| PASS | Three versions of a key in staging, with a tie, latest listed first | (504.0, 'staged 3, duplicates 2, updated 1') |
-| PASS | Three versions of a key in staging, with a tie, latest listed last | (504.0, 'staged 3, duplicates 2, updated 1') |
-| PASS | Staged version older than production | (504.0, 'updated 0, stale_skipped 1') |
-| PASS | Batch that starts at an outdated watermark | refused (WRONG_WATERMARK), nothing changed |
-| PASS | Batch with rows missing from staging | refused (WRONG_COUNT), nothing changed |
-| PASS | Full batch with no rows | refused (EMPTY_FULL), nothing changed |
-| PASS | Reconcile after all of these | 0 |
-| PASS | Same file PUT and COPY again, same CALL again | ('SKIPPED', 0, 'already_applied', 'unchanged') |
-| PASS | Killed between COPY and merge | ('watermark unmoved', 700.0, '1 row left in staging') |
-| PASS | Next run after the kill | succeeded: exported 1, inserted 0, updated 1, deleted 0 |
-| PASS | Reconcile after the kill, staging empty | (0, 0) |
-| PASS | Failed run is in SYNC_RUNS | (1, 'failed', 'copy') |
-| PASS | Two Snowflake values altered, day totals still equal | (1, 2) |
-| PASS | Full sync repairs them | ('succeeded: exported 70, inserted 0, updated 2, deleted 0', 0) |
-| PASS | Changed in Postgres after the sync: pending | 0 |
-| PASS | The same with a lag limit of 0 minutes: stale | 1 |
-| PASS | Deleted in Postgres, incremental sync: reported | (1, 1) |
-| PASS | Full sync marks it deleted | ('succeeded: exported 69, inserted 0, updated 0, deleted 1', 0) |
-| PASS | Rows in the customer view, rows in the table | (69, 70) |
-| PASS | The row returns to Postgres: un-deleted | (70, 70) |
-| PASS | Final reconcile | 0 |
-
-What reconciliation prints for the two altered values. Every total matches, so a check of
-counts and sums alone would have passed:
-
-```
-ERROR run_id=20261223T043721Z-e137 gas_day tsp=006900773 gas_day=2026-12-19 result=DIFFERENT differences=2 pg_rows=70 sf_rows=70 pg_operating_capacity=2999493.0 sf_operating_capacity=2999493.0 pg_scheduled_quantity=244079.0 sf_scheduled_quantity=244079.0 pg_operationally_available=2765360.0 sf_operationally_available=2765360.0
-ERROR run_id=20261223T043721Z-e137 difference tsp=006900773 gas_day=2026-12-19 problem=value_differs loc=010137 loc_qti=RPQ cycle_id=1 column=scheduled_quantity postgres=504.0 snowflake=509.0
-ERROR run_id=20261223T043721Z-e137 difference tsp=006900773 gas_day=2026-12-19 problem=value_differs loc=010138 loc_qti=RPQ cycle_id=1 column=scheduled_quantity postgres=29427.0 snowflake=29422.0
-ERROR run_id=20261223T043721Z-e137 reconcile finished result=DIFFERENT watermark="2026-12-23 04:37:15.367422" postgres_rows=70 snowflake_rows=70 differences=2 pending=0 oldest_pending_minutes=0 max_lag_minutes=60
-```
 
 ### README question: what happens when a row is deleted in Postgres, and how should Snowflake handle it?
 
@@ -497,7 +271,7 @@ the complete set of keys, and the procedure marks every production row that is m
 from it as `IS_DELETED`. Customers read the view `FLOW_RAW_CURRENT`, which hides those rows.
 
 Snowflake uses a soft delete because it keeps the history and can be undone: if the row
-returns to Postgres, the next sync clears the flag.
+returns to Postgres, the next sync clears the flag. Check sync log in data/sync. tests/test_reconcile.py also tests variations of this question in def test_each_kind_of_difference_is_named()
 
 If deletes became routine, a full export each time would be wasteful. I would record them
 in a tombstone table with a Postgres `AFTER DELETE` trigger, or use change data capture
@@ -532,46 +306,144 @@ with the merge. What changes is how much data each step touches.
 - Change tracking depends on the trigger and the server clock. The sync refuses to start if
   the trigger is off, and reconciliation catches what slips through.
 
-## Part 4: a read-only MCP server over `flow_raw`
+## Part 3: sync to Snowflake
 
-An AI assistant (Claude Desktop, Claude Code or any MCP client) can ask questions about
-the scraped data through three tools:
+```
+read watermark ─> export changed rows ─> upload to staging ─> merge ─> reconcile
+ (Snowflake)        (Postgres)            (Snowflake)           │       (compare both sides)
+                                                                └─ data and watermark saved
+                                                                   in one transaction
+```
 
-| Tool | Answers |
+The watermark is the time up to which every change has already been synced.
+
+**How sent rows are tracked (D-004, D-020).** A Postgres trigger sets `updated_at` when
+a business column of a row changes, and only then, so an identical re-scrape is never
+sent. Each run exports `watermark < updated_at <= upper bound`. The watermark is stored
+in Snowflake and saved in the same transaction as the merge.
+
+**Why no change is lost.** The upper bound is the Postgres clock, read under a brief
+`SHARE` lock. The lock waits until no writer is open, so a transaction that commits late
+cannot end up behind the watermark. The loader opens its transaction only after the
+site has been fetched and parsed, so the wait is short; if the table stays busy the run
+gives up after five attempts of 2 s and changes nothing.
+
+**The merge (D-021).** `MERGE_FLOW_RAW` keeps the latest version of each natural key in
+staging, updates a row only if one of its 42 value columns `IS DISTINCT FROM` production,
+and inserts new rows. It refuses a batch that starts at an outdated watermark or that is
+incomplete.
+
+**Safe to re-run (D-022).** Nothing is resumed. A run that dies before the merge commits
+leaves the watermark where it was, and the next run exports the same changes again. After
+the commit there is nothing left to do.
+
+**Reconciliation (D-024).** Compares every row and business column, not only totals, and
+prints counts and totals per pipeline and gas day. Rows changed since the last sync are
+`pending`, not errors, until they are older than `SYNC_MAX_LAG_MINUTES` (60). In
+production `make reconcile` should also have its own schedule: the check inside
+`make sync` cannot report that `make sync` stopped running.
+
+**Logs.** `data/sync/<sync_id>/sync.log` locally, and one row per run in the Snowflake
+table `SYNC_RUNS` (window, rows exported, staged, inserted, updated, deleted, status).
+
+| Decision | Why |
 |---|---|
-| `list_locations` | Which locations a pipeline has, with search |
-| `get_capacity` | Capacity, scheduled and available quantity of one location, gas day and direction: latest cycle, plus the earlier cycles it replaced |
-| `most_constrained` | The fullest points of a pipeline on a gas day, by scheduled / operating capacity |
+| **A database trigger sets `updated_at`** (D-004) | It catches every change, including manual ones, and moves only when the data really changed |
+| **The watermark is saved in the same transaction as the merge** (D-020) | A crash cannot leave the data and the watermark disagreeing |
+| **A failed run is started again, not resumed** (D-022) | Recovery uses the same code as a normal run, so there is no special path to get wrong |
+| **The merge refuses an outdated or incomplete batch** (D-021) | A half-uploaded or competing sync cannot damage the customer table |
+| **Reconciliation compares every row, not only totals** (D-024) | Two errors can cancel out in a total. It runs after every `make sync` |
+| **Deletes are reported first, then applied as soft deletes** (D-005) | The pipeline never deletes, so a missing row is probably a mistake. A person looks first, and it can be undone |
+| **Key-pair login, and a read-only view for customers** (D-025) | There is no password to leak, and customers never see staging or deleted rows |
 
-### Setup
+**Trade-off:** the sync briefly locks the table to be sure no change is missed. That is fine
+for one loader. With thousands of constant writers, I would use change data capture (CDC).
 
-Needs Postgres running with Part 1 data (`make up`, `make run`) and the packages from
-`make setup`.
+## Main code
 
-```sh
-make mcp-setup     # creates the read-only login and .env.mcp; nothing to fill in
+Python files are under `src/criterion_pipeline/sync/`.
+
+| File | Its job | Main function |
+|---|---|---|
+| `run.py` | Runs the sync steps in order, logs them and sets the exit code | `sync` |
+| `source.py` | Postgres side: finds the rows that changed since the last sync | `upper_bound`, `read_window` |
+| `export.py` | Writes those rows to a compressed CSV without changing any value | `write_export` |
+| `warehouse.py` | Snowflake side: uploads the file, loads it and calls the merge | `Warehouse` |
+| `reconcile.py` | Compares both sides row by row and reports any difference | `reconcile` |
+| `columns.py` | The one list of columns that every step uses | |
+
+### Database and scripts
+
+| File | Its job |
+|---|---|
+| `db/init/03_flow_raw_change_tracking.sql` | Adds `updated_at` and the trigger that moves it only when the data changes |
+| `sql/part3/00_setup.sql` | One-time Snowflake setup: warehouse, database, roles and service user |
+| `sql/part3/01_tables.sql` | The Snowflake tables, the customer view, and the staging area |
+| `sql/part3/02_merge_procedure.sql` | Merges a batch and saves the watermark in one transaction |
+| `scripts/verify_sync.py` | Tests the whole sync on a real Snowflake account (`make verify-sync`) |
+
+## Tests
+
+89 test cases in `tests/part3/`. They need Postgres but not Snowflake: a stand-in takes its place.
+
+| Test file | Cases | What it tests | Main cases |
+|---|---:|---|---|
+| `test_change_tracking.py` | 13 | The `updated_at` trigger | An identical re-scrape does not move it. A changed value moves it for that row only, even when edited by hand. The migration keeps existing rows and can run twice |
+| `test_source.py` | 9 | Finding the changed rows | None are lost or sent twice. A slow writer that commits late is not skipped. The sync refuses to start if the trigger is off |
+| `test_export.py` | 17 | The CSV keeps every value exact | NULL and an empty string stay different. Quotes, line breaks, accents, long numbers and timestamps survive |
+| `test_sync_run.py` | 17 | A whole sync, including crashes | The first run sends everything, the second nothing, and later runs only what changed. A crash after any step loses nothing. A failed step is reported and the next run recovers |
+| `test_reconcile.py` | 15 | Comparing the two sides | Two errors that cancel out in the totals are still found. Missing, extra and duplicate rows are named. A recent change counts as pending, and an old one as a failure |
+| `test_snowflake_config.py` | 12 | Snowflake settings | Missing settings are named, a bad key is refused, and the key is never shown. Part 1 runs without Snowflake settings |
+| `test_snowflake_sql.py` | 6 | The SQL files and `columns.py` agree | Tables, view and merge use every column. This reads the SQL as text and does not run it |
+
+**Checked on a real account instead:** the merge procedure cannot run in `make test`.
+`make verify-sync` runs 32 checks against Snowflake, covering updates, deletes, crashes and
+repairs. All 32 passed on 2026-12-22.
+
+
+## Part 4: MCP server
+
+```
+AI assistant ─> 3 fixed tools ─> read-only login ─> Postgres flow_raw
+                list_locations
+                get_capacity
+                most_constrained
 ```
 
-**Claude Code:** open this folder and approve the `criterion-flow` server (`.mcp.json`).
+| Decision | Why |
+|---|---|
+| **Three fixed tools; the AI never writes SQL** (D-026) | It can only fill in checked values such as a location or a gas day |
+| **A separate login that can only read** (D-026) | Even if the AI or our code misbehaves, the database refuses to change anything |
+| **The database does the math** | The AI copies numbers instead of calculating them |
+| **Missing data is a clear error, never 0 or an empty list** | The AI has nothing to explain away or fill in |
+| **"Most constrained" ranks by utilization and always gives full counts** (D-027) | 110 Tallgrass delivery points were at 100 % on 2026-12-21. A plain top 10 would hide that |
 
-**Claude Desktop:** add this to `claude_desktop_config.json` (Settings, Developer, Edit
-Config), with your own paths, then quit and reopen the app. If `uv` is not found, use its
-full path.
+**Trade-off:** it runs locally for one user. For customers it would need sign-in, rate limits,
+and Snowflake's customer view as its source.
 
-```json
-{
-  "mcpServers": {
-    "criterion-flow": {
-      "command": "uv",
-      "args": ["--directory", "C:\\path\\to\\Criterion_OA", "run", "--no-sync",
-               "--env-file", ".env.mcp", "python", "-m", "mcp_server"]
-    }
-  }
-}
-```
+## Main code
 
-`make ask Q="..."` asks Claude Code one question with no tools except these three, saves
-the transcript and checks its numbers. It needs the `claude` CLI signed in.
+| File | Its job | Main function |
+|---|---|---|
+| `mcp_server/__main__.py` | Starts the server | `main` |
+| `mcp_server/server.py` | Defines the three tools, checks their inputs and hides internal errors | `build_server` |
+| `mcp_server/queries.py` | The fixed queries behind the tools. The AI never writes SQL | `list_locations`, `get_capacity`, `most_constrained` |
+| `mcp_server/db.py` | Opens a read-only transaction per question and refuses a login that could write | `read_only`, `refuse_writer` |
+| `sql/part4/01_reader_role.sql` | Creates the login that can only read `flow_raw` | |
+| `scripts/mcp_setup.py` | Applies that role and saves its login in `.env.mcp` (`make mcp-setup`) | `main` |
+| `scripts/ask_mcp.py` | Asks one question from the terminal, saves the transcript and checks its numbers (`make ask`) | `main` |
+
+The saved transcripts/ tests are in `docs/part4/`.
+
+## Tests
+
+58 test cases in `tests/part4/`. No AI model is involved, so they give the same result every time.
+
+| Test file | Cases | What it tests | Main cases |
+|---|---:|---|---|
+| `test_queries.py` | 22 | The tools give the right answers | The latest cycle is used and agrees with the Part 2 query. Pipelines and directions are never mixed. Missing data is explained, not shown as 0. Points tied at 100 % are all counted |
+| `test_reader_role.py` | 22 | The login really is read-only | It can read `flow_raw` and is refused 12 other actions, such as insert, delete, drop and reading passwords. The server refuses any login that can write, including the admin |
+| `test_server.py` | 14 | The server as an AI client sees it | There are only three tools and none accepts SQL. Bad inputs never reach the database. Errors do not reveal internal details. The number check catches figures that no tool returned |
 
 ### Transcripts
 
@@ -587,6 +459,18 @@ on gas day 2026-12-21, so no single point was "the most constrained". At 38 of t
 posted capacity moves with the scheduled quantity (Colorado Lateral: 23,589 of 23,589,
 then 26,382 of 26,382, then 26,526 of 26,526), so their 100 % may be how Tallgrass posts them. We infer that from
 the data; Tallgrass does not say so.
+
+
+### Known limits
+
+- "Yesterday" is only as fresh as the last `make run`. The tools say which cycles are missing.
+- Whether a full point's capacity "moves with the scheduled quantity" is judged on up to three
+  gas days, ending on the one asked about, and only on those loaded. More days find more such
+  points: the 38 above rest on two days, and adding 2026-12-22 makes them 67.
+- Points that post a capacity of 0 cannot be ranked. If gas is scheduled there, they are
+  listed separately (five on AlaTenn).
+- It runs locally, for one user, over stdio. For customers it would need HTTP with sign-in,
+  rate limits, and Snowflake's `FLOW_RAW_CURRENT` view as its source.
 
 ### README question: how do you stop the AI from making up numbers or running unsafe queries?
 
@@ -628,28 +512,15 @@ The data then ended on 2026-12-21.
   server's instructions explain the difference. A test covers both fields. Asked again, the
   model got the date right.
 
-Reading the answers by hand found more:
+**Outside of Part 4 AI correction;**
+Part 1: Tallgrass at first didn't pull the meas_basis_desc- it prints it once on the web page and leaves it out of the download. AI scraper implementation for the units left it blank so I went to the page manually and decided to have it as a constant parameter throughout for important unit reading. There is a check for the consistent unit in the tallgrass adapter- if it changes it won't download the data and it fails loudly (see tests/part1/test_tallgrass.py)
 
-| Wrong | Fix |
-|---|---|
-| Opus called the 68 points at 100 % that lack the moving-capacity pattern "strongest candidates for real constraints" | Full points come in two groups, and the notes say that neither is proven to be a bottleneck |
-| Haiku named the "largest scheduled quantities" from a list cut off by utilization, and skipped the third largest | The instructions say a cut-off list cannot answer that |
-| Asked for a pipeline total, Haiku looked up every location one by one (over 70 calls) and still had none | The instructions say there is no total, and why (points may overlap) |
+Part 2 03_quality_checks.sql at R5: R5 is the only required check that finds rows that aren't there.
 
-We also asked the first question through a plain "top 10" tool for comparison. Haiku
-[ranked ten tied points from 1 to 10](docs/part4/wrong-plain-top-10.md) and could not know
-that 110 were full.
+That matters for the latest-value query. If ID3 is missing, the query returns ID2 as the "latest" and nothing looks wrong. R5 is what tells you a later cycle is absent.
 
-These fixes were re-checked with one run each on Haiku, Sonnet and Opus. That is
-encouraging, not proof: a model can still word something wrongly.
+What was wrong at first
 
-### Known limits
+To find missing rows, R5 builds a list of the days it expects. AI's first version took one date range from the whole table and applied it to every pipeline. If pipeline A had days 1–3 and pipeline B had only day 3, R5 reported B as missing days 1 and 2, which it was never expected to have. Two different pipeline ranges would show missing data where they don't match up (In our case is fine but to be more robust for the question, it would be wrong)
 
-- "Yesterday" is only as fresh as the last `make run`. The tools say which cycles are missing.
-- Whether a full point's capacity "moves with the scheduled quantity" is judged on up to three
-  gas days, ending on the one asked about, and only on those loaded. More days find more such
-  points: the 38 above rest on two days, and adding 2026-12-22 makes them 67.
-- Points that post a capacity of 0 cannot be ranked. If gas is scheduled there, they are
-  listed separately (five on AlaTenn).
-- It runs locally, for one user, over stdio. For customers it would need HTTP with sign-in,
-  rate limits, and Snowflake's `FLOW_RAW_CURRENT` view as its source.
+The sample has only one pipeline, so the output looked correct. I added tests/part2/test_quality_checks.py def test_r5_range_is_per_pipeline for this case. 
