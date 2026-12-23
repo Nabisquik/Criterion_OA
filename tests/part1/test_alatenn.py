@@ -112,11 +112,13 @@ def test_first_receipt_row_maps_to_flow_raw() -> None:
         "post_time": "16:48:16",
         "loc": "010137",
         "loc_name": "TGP to AlaTenn - Corinth",
+        "loc_segment": None,  # not published by AlaTenn
         "loc_zone": None,  # ZoneNm is null in the source
         "loc_purp_desc": "Receipt Location",
         "loc_qti": "RPQ",
         "loc_qti_desc": "Receipt point(s) quantity",
         "meas_basis_desc": "MMBtu",
+        "it_desc": "No",  # ItIndDescr
         "design_capacity": 65000.0,
         "operating_capacity": 65000.0,
         "scheduled_quantity": 504.0,
@@ -125,6 +127,22 @@ def test_first_receipt_row_maps_to_flow_raw() -> None:
         "bidirectional": None,  # not published by AlaTenn
         "scrape_date": SCRAPED_AT.replace(tzinfo=None),
         "file_name": FILE_NAME,
+    }
+
+
+def test_it_desc_is_the_sites_own_text() -> None:
+    # ItIndDescr read by eye from timely_receipt.json.
+    records = parse_postings(fixture_bytes("alatenn/timely_receipt.json"))
+    rows = normalize_all(records, SPEC, request())
+    assert {r.values["loc"]: r.values["it_desc"] for r in rows} == {
+        "010137": "No",
+        "010138": "Yes",
+        "010139": "Yes",
+        "010140": "Yes",
+        "010362": "No",
+        "011331": "No",
+        "012658": "No",
+        "012732": "No",
     }
 
 

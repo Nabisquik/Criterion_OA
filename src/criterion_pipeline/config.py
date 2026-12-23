@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import ClassVar
 
 
 class ConfigError(Exception):
@@ -29,6 +32,7 @@ class Settings:
     reject_threshold: float = 0.2  # a unit with a higher reject share is failed
     pipelines: tuple[str, ...] | None = None  # None = every registered pipeline
     log_level: str = "INFO"
+    sync_max_lag_minutes: int = 60  # reconcile fails when a change waited longer (D-024)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -67,9 +71,55 @@ class Settings:
                     else None
                 ),
                 log_level=env.get("LOG_LEVEL", "INFO").upper(),
+                sync_max_lag_minutes=int(env.get("SYNC_MAX_LAG_MINUTES", "60")),
             )
         except ValueError as exc:
             raise ConfigError(f"Invalid setting: {exc}") from exc
         if settings.gas_days < 1 or not 0 <= settings.reject_threshold <= 1:
             raise ConfigError("GAS_DAYS must be >= 1 and REJECT_THRESHOLD between 0 and 1")
         return settings
+
+
+@dataclass(frozen=True)
+class SnowflakeSettings:
+    """Part 3 only, so Part 1 runs without any of these variables (D-025)."""
+
+    account: str
+    user: str
+    private_key: bytes = field(repr=False)  # PKCS#8, DER
+    role: str
+    warehouse: str
+    database: str
+    schema: str
+
+    # Names created by sql/part3/00_setup.sql. Not secret; override if yours differ.
+    DEFAULTS: ClassVar[Mapping[str, str]] = {
+        "USER": "CRITERION_SYNC_SVC",
+        "ROLE": "CRITERION_SYNC",
+        "WAREHOUSE": "CRITERION_WH",
+        "DATABASE": "CRITERION",
+        "SCHEMA": "PIPELINE",
+    }
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> SnowflakeSettings:
+        env = os.environ if env is None else env
+        names = ("ACCOUNT", "PRIVATE_KEY", *cls.DEFAULTS)
+        values = {
+            name.lower(): env.get(f"SNOWFLAKE_{name}", "").strip() or cls.DEFAULTS.get(name, "")
+            for name in names
+        }
+        missing = [f"SNOWFLAKE_{name}" for name in names if not values[name.lower()]]
+        if missing:
+            raise ConfigError(f"Missing environment variables {missing}. See .env.example.")
+        text = values.pop("private_key")
+        try:
+            key = base64.b64decode(text, validate=True)
+        except (binascii.Error, ValueError):
+            key = b""
+        if len(key) < 256 or key[0] != 0x30:  # a DER key is a SEQUENCE; the value is never shown
+            raise ConfigError(
+                f"SNOWFLAKE_PRIVATE_KEY is not a base64 DER private key (it has {len(text)} "
+                "characters, about 1600 are expected). See the README, Snowflake setup."
+            )
+        return cls(private_key=key, **values)

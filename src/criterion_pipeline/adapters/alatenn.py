@@ -75,6 +75,7 @@ SPEC = SiteSpec(
         "loc_purp_desc": "LocPurpDescr",
         "loc_qti_desc": "LocQtyTypeDescr",
         "meas_basis_desc": "MeasBasisDescr",
+        "it_desc": "ItIndDescr",
         "design_capacity": "DesignCapQty",
         "operating_capacity": "OprCapQty",
         "scheduled_quantity": "TotalSchdQty",

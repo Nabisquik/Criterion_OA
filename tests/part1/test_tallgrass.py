@@ -101,6 +101,29 @@ def test_renamed_direction_radio_fails_loudly() -> None:
         check_form(html.replace('value="rbReceipt"', 'value="rbReceipts"'))
 
 
+@pytest.mark.parametrize(
+    ("published", "changed"),
+    [
+        # The published texts were read by eye from contract.html.
+        ("Million BTU's (displayed as Dth)", "Thousand Cubic Feet (Mcf)"),
+        (">Receipt/Receipt Location/Receipt point(s) quantity<", ">Receipt<"),
+        (">Delivery/Delivery Location/Delivery point(s) quantity<", ">Segment(s) quantity<"),
+    ],
+)
+def test_changed_page_label_fails_loudly(published: str, changed: str) -> None:
+    # Rows get their unit and quantity type from these labels, so a change must stop the run.
+    html = fixture_bytes("tallgrass/contract.html").decode("utf-8")
+    assert html.count(published) == 1
+    with pytest.raises(SchemaDriftError, match="page label .* changed"):
+        check_form(html.replace(published, changed))
+
+
+def test_missing_unit_label_fails_loudly() -> None:
+    html = fixture_bytes("tallgrass/contract.html").decode("utf-8")
+    with pytest.raises(SchemaDriftError, match="lblMeasBas changed: page has ''"):
+        check_form(html.replace('id="mainContent_lblMeasBas"', 'id="mainContent_lblUnit"'))
+
+
 def test_challenge_page_fails_the_layout_check() -> None:
     with pytest.raises(SchemaDriftError):
         check_form(fixture_bytes("tallgrass/blocked.html").decode("utf-8"))
@@ -126,12 +149,14 @@ def test_delivery_row_12001_maps_to_flow_raw() -> None:
         "post_time": "17:17:21",
         "loc": "12001",
         "loc_name": "BHE/TIGT GOODLAND TBS SHERMAN",
+        "loc_segment": "180",  # LOC_GRP_ID
         "loc_zone": None,
         "loc_purp_desc": "Delivery Location",  # from the request (open question 5)
         "loc_qti": "DPQ",  # from the request: the file has no direction column
-        "loc_qti_desc": None,
-        "meas_basis_desc": None,
-        "design_capacity": None,  # CAP_QTY is not mapped until confirmed (D-007)
+        "loc_qti_desc": "Delivery point(s) quantity",  # page label, not in the file
+        "meas_basis_desc": "MMBtu",  # page label "Million BTU's (displayed as Dth)"
+        "it_desc": "No",  # IT_IND N
+        "design_capacity": 13000.0,  # CAP_QTY (D-007)
         "operating_capacity": 13000.0,
         "scheduled_quantity": 4417.0,  # NET_SCHD_QTY, not SCHD_QTY (0) (D-015)
         "operationally_available": 8583.0,
@@ -139,6 +164,99 @@ def test_delivery_row_12001_maps_to_flow_raw() -> None:
         "bidirectional": "N",
         "scrape_date": SCRAPED_AT.replace(tzinfo=None),
         "file_name": FILE_NAME,
+    }
+
+
+@pytest.mark.parametrize(
+    ("fixture", "direction", "loc", "design", "operating"),
+    [
+        # CAP_QTY and OP_CAP_QTY read by eye from each LOC_ID's line. They differ in
+        # every row here, so mapping the wrong one of the two fails.
+        (RECEIPT, Direction.RECEIPT, "60495", 1950.0, 2000.0),
+        (RECEIPT, Direction.RECEIPT, "19350", 29520.0, 0.0),
+        (DELIVERY, Direction.DELIVERY, "15141", 1355.0, 2097.0),
+        # A posted 0 is loaded as 0, not NULL.
+        (DELIVERY, Direction.DELIVERY, "9673", 0.0, 75000.0),
+    ],
+)
+def test_design_capacity_is_cap_qty_not_operating_capacity(
+    fixture: str, direction: Direction, loc: str, design: float, operating: float
+) -> None:
+    records = parse_download(fixture_bytes(fixture))
+    rows = normalize_all(records, SPEC, request("tallgrass", direction=direction))
+    row = next(r for r in rows if r.values["loc"] == loc)
+    assert row.errors == []
+    assert row.values["design_capacity"] == design
+    assert row.values["operating_capacity"] == operating
+
+
+@pytest.mark.parametrize(
+    ("fixture", "direction", "loc", "it_desc"),
+    [
+        # IT_IND read by eye from each LOC_ID's line: Y, N, Y, N.
+        (RECEIPT, Direction.RECEIPT, "44619", "Yes"),
+        (RECEIPT, Direction.RECEIPT, "19350", "No"),
+        (DELIVERY, Direction.DELIVERY, "15000", "Yes"),
+        (DELIVERY, Direction.DELIVERY, "12001", "No"),
+    ],
+)
+def test_it_indicator_becomes_its_naesb_description(
+    fixture: str, direction: Direction, loc: str, it_desc: str
+) -> None:
+    records = parse_download(fixture_bytes(fixture))
+    rows = normalize_all(records, SPEC, request("tallgrass", direction=direction))
+    row = next(r for r in rows if r.values["loc"] == loc)
+    assert row.errors == []
+    assert row.values["it_desc"] == it_desc
+
+
+@pytest.mark.parametrize(
+    ("code", "errors"),
+    [("X", ["it_desc (IT_IND): unknown IT indicator: 'X'"]), ("", [])],
+)
+def test_unknown_it_indicator_is_an_error_and_blank_is_null(code: str, errors: list[str]) -> None:
+    body = fixture_bytes(RECEIPT)
+    first = body.split(b"\r\n")[1]
+    changed = first.replace(b"\tN\t12/18/2026\t", b"\t" + code.encode() + b"\t12/18/2026\t")
+    assert changed != first
+    records = parse_download(body.replace(first, changed))
+    row = normalize_all(records, SPEC, request("tallgrass", direction=Direction.RECEIPT))[0]
+    assert row.errors == errors
+    assert row.values["it_desc"] is None
+
+
+@pytest.mark.parametrize(
+    ("fixture", "direction", "loc", "segment"),
+    [
+        # LOC_GRP_ID read by eye from each LOC_ID's line.
+        (RECEIPT, Direction.RECEIPT, "60495", "790"),
+        (RECEIPT, Direction.RECEIPT, "19350", "50"),
+        (DELIVERY, Direction.DELIVERY, "19350", "50"),
+        (DELIVERY, Direction.DELIVERY, "15141", "420"),
+    ],
+)
+def test_loc_segment_is_loc_grp_id(
+    fixture: str, direction: Direction, loc: str, segment: str
+) -> None:
+    records = parse_download(fixture_bytes(fixture))
+    rows = normalize_all(records, SPEC, request("tallgrass", direction=direction))
+    row = next(r for r in rows if r.values["loc"] == loc)
+    assert row.errors == []
+    assert row.values["loc_segment"] == segment
+
+
+@pytest.mark.parametrize(
+    ("fixture", "direction", "loc_qti_desc"),
+    [
+        (RECEIPT, Direction.RECEIPT, "Receipt point(s) quantity"),
+        (DELIVERY, Direction.DELIVERY, "Delivery point(s) quantity"),
+    ],
+)
+def test_page_labels_fill_every_row(fixture: str, direction: Direction, loc_qti_desc: str) -> None:
+    records = parse_download(fixture_bytes(fixture))
+    rows = normalize_all(records, SPEC, request("tallgrass", direction=direction))
+    assert {(r.values["meas_basis_desc"], r.values["loc_qti_desc"]) for r in rows} == {
+        ("MMBtu", loc_qti_desc)
     }
 
 

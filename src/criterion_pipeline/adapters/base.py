@@ -12,7 +12,7 @@ from types import TracebackType
 from typing import Any, ClassVar, Protocol, Self
 
 from criterion_pipeline.config import Settings
-from criterion_pipeline.model import Cycle, FetchRequest, RawResponse, SourceRecord
+from criterion_pipeline.model import Cycle, Direction, FetchRequest, RawResponse, SourceRecord
 
 
 class AdapterError(Exception):
@@ -48,6 +48,10 @@ class SiteSpec:
     direction_field: str | None = None
     # True: loc_purp_desc is not published per row and is derived from the request.
     purpose_from_request: bool = False
+    # Values the site prints once on its page instead of in each row, per requested
+    # direction: flow_raw column -> value. The adapter's layout check must confirm
+    # the page still says so, because the rows cannot.
+    page_values: Mapping[Direction, Mapping[str, str]] = field(default_factory=dict)
 
     @property
     def required_fields(self) -> frozenset[str]:

@@ -39,6 +39,15 @@ LOCATION_VALUE = {Direction.RECEIPT: "rbReceipt", Direction.DELIVERY: "rbDeliver
 # is latest, under that cycle's own id. It is not a cycle and is never requested.
 BEST_AVAILABLE = "0"
 
+# Text printed once on the page, by element id, exactly as published. The file does
+# not repeat it, so SPEC.page_values relies on it and check_form confirms it (D-007).
+PAGE_LABELS = {
+    "mainContent_lblMeasBas": "Meas Basis Desc: Million BTU's (displayed as Dth)",
+    "mainContent_rbReceipt": "Receipt/Receipt Location/Receipt point(s) quantity",
+    "mainContent_rbDelivery": "Delivery/Delivery Location/Delivery point(s) quantity",
+}
+MEAS_BASIS = "MMBtu"  # million BTU, in AlaTenn's spelling so the two can be compared
+
 HEADER_PREFIX = "TSP_NO\t"  # first bytes of every Download response
 
 
@@ -52,6 +61,18 @@ def _post_date(value: Any) -> date:  # noqa: ANN401
     return datetime.strptime(str(value).strip(), "%m/%d/%Y").date()
 
 
+# NAESB's code table for the IT indicator (D-007). AlaTenn publishes the same words.
+IT_DESC = {"Y": "Yes", "N": "No"}
+
+
+def _it_desc(value: Any) -> str:  # noqa: ANN401
+    """'Y' -> 'Yes', 'N' -> 'No'. Any other code has no known meaning."""
+    code = str(value).strip()
+    if code not in IT_DESC:
+        raise ValueError(f"unknown IT indicator: {value!r}")
+    return IT_DESC[code]
+
+
 SPEC = SiteSpec(
     key="tallgrass",
     raw_ext="tsv",
@@ -60,6 +81,16 @@ SPEC = SiteSpec(
     cycle_field="CYCLE_ID",
     direction_field=None,  # the file has no direction column: it comes from the request
     purpose_from_request=True,
+    page_values={
+        Direction.RECEIPT: {
+            "meas_basis_desc": MEAS_BASIS,
+            "loc_qti_desc": "Receipt point(s) quantity",
+        },
+        Direction.DELIVERY: {
+            "meas_basis_desc": MEAS_BASIS,
+            "loc_qti_desc": "Delivery point(s) quantity",
+        },
+    },
     field_map={
         "tsp": "TSP_DUNS_NO",
         "tsp_name": "TSP_NM",
@@ -68,6 +99,10 @@ SPEC = SiteSpec(
         "post_time": "POST_TM",
         "loc": "LOC_ID",
         "loc_name": "LOC_NM",
+        # The site's grid shows LOC_GRP_ID under the heading "Loc Segment" (D-007).
+        "loc_segment": "LOC_GRP_ID",
+        # The site's grid shows CAP_QTY under the heading "Design Capacity" (D-007).
+        "design_capacity": "CAP_QTY",
         "operating_capacity": "OP_CAP_QTY",
         # NET_SCHD_QTY, not SCHD_QTY: the site's own OPER_AVAIL_CAP_QTY equals
         # OP_CAP_QTY - NET_SCHD_QTY on every row checked (D-015).
@@ -75,26 +110,32 @@ SPEC = SiteSpec(
         "operationally_available": "OPER_AVAIL_CAP_QTY",
         "unsubscribed_capacity": "UNSUB_QTY",
         "bidirectional": "BI_DI",
-        # CAP_QTY is not mapped: unconfirmed whether it is design capacity (D-007).
+        "it_desc": "IT_IND",
     },
-    converters={"eff_gas_day": _gas_day, "post_date": _post_date},
+    converters={"eff_gas_day": _gas_day, "post_date": _post_date, "it_desc": _it_desc},
 )
 
 
 class _FormReader(HTMLParser):
-    """Collects the cycle options, location radio values and ids from the page."""
+    """Collects the cycle options, location radio values, ids and labels from the page."""
 
     def __init__(self) -> None:
         super().__init__()
         self.cycle_codes: set[str] = set()
         self.locations: set[str] = set()
         self.ids: set[str] = set()
+        self.labels: dict[str, str] = {}  # element id -> its text, for PAGE_LABELS
         self._in_cycle_select = False
+        self._label: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr = dict(attrs)
         if attr.get("id"):
             self.ids.add(str(attr["id"]))
+        if tag in ("span", "label"):
+            # A <label> names the element it describes in `for`.
+            target = attr.get("for") if tag == "label" else attr.get("id")
+            self._label = target if target in PAGE_LABELS else None
         if tag == "select":
             self._in_cycle_select = attr.get("name") == CYCLE_SELECT
         elif tag == "option" and self._in_cycle_select and attr.get("value") is not None:
@@ -102,9 +143,15 @@ class _FormReader(HTMLParser):
         elif tag == "input" and attr.get("type") == "radio" and attr.get("name") == LOCATION_RADIO:
             self.locations.add(str(attr.get("value")))
 
+    def handle_data(self, data: str) -> None:
+        if self._label is not None:
+            self.labels[self._label] = self.labels.get(self._label, "") + data
+
     def handle_endtag(self, tag: str) -> None:
         if tag == "select":
             self._in_cycle_select = False
+        elif tag in ("span", "label"):
+            self._label = None
 
 
 def check_form(html: str) -> None:
@@ -123,6 +170,13 @@ def check_form(html: str) -> None:
         raise SchemaDriftError(
             f"Tallgrass location options changed: page has {sorted(form.locations)}"
         )
+    for element_id, expected in PAGE_LABELS.items():
+        found = " ".join(form.labels.get(element_id, "").split())
+        if found != expected:
+            raise SchemaDriftError(
+                f"Tallgrass page label {element_id} changed: page has {found!r}, "
+                f"expected {expected!r}"
+            )
 
 
 def is_download(body: bytes) -> bool:
